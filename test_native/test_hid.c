@@ -149,6 +149,7 @@ static void test_stadia(void) {
 
     // Hat at 6 is left, both sticks centered
     gamepad_report_t report = parse_gamepad_report(pad1_reports[0], 11, &pad);
+    assert(report.valid);
     assert(3 == report.report_id);
     assert(0 == report.buttons.up);
     assert(0 == report.buttons.down);
@@ -255,13 +256,17 @@ static void test_dualshock4_clone(void) {
     ESP_LOGI(TAG, "Fake DualShock controller passed");
 }
 
-/// A mouse is not a gamepad, and asking for one back leaves the report empty
+/// A mouse is not a gamepad, and asking for one back leaves the report empty: no buttons, sticks
+/// centred rather than pushed hard up-left, and marked as not a gamepad report
 static void test_a_mouse_is_not_a_gamepad(void) {
     hid_gamepad_t pad;
     assert(!hid_gamepad_open(&pad, mouse1_desc, mouse1_len, UNKNOWN_VID, UNKNOWN_PID));
 
     gamepad_report_t report = parse_gamepad_report(mouse1_reports[1], 8, &pad);
+    assert(!report.valid);
     assert(0 == report.buttons.val);
+    assert(128 == report.lx && 128 == report.ly);
+    assert(128 == report.rx && 128 == report.ry);
 
     ESP_LOGI(TAG, "Mice are left alone");
 }
@@ -279,6 +284,7 @@ static void test_registered_driver(void) {
     assert(NULL == badge_hid_gamepad_quirk());
 
     gamepad_report_t pad = handle_gamepad_event(pad1_reports[3], 11);
+    assert(pad.valid);
     assert(1 == pad.buttons.l4);  // Button 17, which is the first bit but not the first button
     assert(1 == pad.buttons.r4);  // Button 18
     assert(0 == pad.buttons.a);

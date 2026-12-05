@@ -27,21 +27,20 @@ static QueueHandle_t bsp_event_queue = NULL;
 
 static const mouse_driver_t* active_mouse_driver = NULL;
 
-// What the devices last reported. Written from the USB host task and read by whatever draws the
-// screen, so the sequence number is bumped on either side of a write and readers retry on an odd
-// or changed one rather than take a lock.
-static volatile badge_hid_state_t hid_state = {0};
+// What the devices last reported. Written from the USB host tasks and read by whatever draws the
+// screen or runs the game. A short spinlock guards it: a retry loop on a sequence number can spin
+// forever when the reader outranks a writer that was preempted mid-update on the same core.
+// `sequence` is still bumped on every write, so a reader can tell that something changed.
+static volatile badge_hid_state_t hid_state      = {0};
+static portMUX_TYPE               hid_state_lock = portMUX_INITIALIZER_UNLOCKED;
 
 void badge_hid_get_state(badge_hid_state_t* out) {
     if (out == NULL) {
         return;
     }
-    uint32_t before, after;
-    do {
-        before = hid_state.sequence;
-        memcpy(out, (const void*)&hid_state, sizeof(*out));
-        after = hid_state.sequence;
-    } while (before != after || (before & 1u));
+    taskENTER_CRITICAL(&hid_state_lock);
+    memcpy(out, (const void*)&hid_state, sizeof(*out));
+    taskEXIT_CRITICAL(&hid_state_lock);
 }
 
 static void print_report_descriptor(const uint8_t* const desc, const int desc_len) {
@@ -128,6 +127,7 @@ static void hid_host_mouse_report_callback(const uint8_t* const data, const int 
 
     mouse_report_t mouse_report = handle_mouse_event(data, length);
 
+    taskENTER_CRITICAL(&hid_state_lock);
     hid_state.sequence++;
     hid_state.mouse_seen    = true;
     hid_state.mouse         = mouse_report;
@@ -135,7 +135,7 @@ static void hid_host_mouse_report_callback(const uint8_t* const data, const int 
     hid_state.mouse_y      += mouse_report.y_displacement;
     hid_state.mouse_tilt   += mouse_report.tilt;
     hid_state.mouse_scroll += mouse_report.scroll;
-    hid_state.sequence++;
+    taskEXIT_CRITICAL(&hid_state_lock);
 
     if (mouse_report.x_displacement > 100) {
         send_navigation_event(BSP_INPUT_NAVIGATION_KEY_RIGHT, 1, 0);
@@ -256,11 +256,17 @@ static void release_held_buttons(void) {
 static void hid_host_generic_report_callback(const uint8_t* const data, const int length) {
     ESP_LOGI(TAG, "Received generic report (%d bytes)", length);
     gamepad_report_t rpt = handle_gamepad_event(data, length);
+    if (!rpt.valid) {
+        // Not a gamepad input report (media keys, battery, vendor data, ...): keep the last good
+        // state and do not release held buttons over it.
+        return;
+    }
 
+    taskENTER_CRITICAL(&hid_state_lock);
     hid_state.sequence++;
     hid_state.gamepad_seen = true;
     hid_state.gamepad      = rpt;
-    hid_state.sequence++;
+    taskEXIT_CRITICAL(&hid_state_lock);
 
     emit_button_changes(rpt.buttons.val);
 
@@ -369,6 +375,125 @@ static inline bool hid_keyboard_get_char(uint8_t modifier, uint8_t key_code, uns
     return true;
 }
 
+/// @brief Map a HID keyboard usage to the PC set 1 scancode the BSP uses for its own keyboard
+///
+/// Apps read the built-in keyboard as scancodes with press and release, so a USB keyboard that
+/// arrives the same way works in every app without knowing which keyboard moved.
+static uint32_t usage_to_scancode(uint8_t usage) {
+    switch (usage) {
+        case 0x04: return BSP_INPUT_SCANCODE_A;
+        case 0x05: return BSP_INPUT_SCANCODE_B;
+        case 0x06: return BSP_INPUT_SCANCODE_C;
+        case 0x07: return BSP_INPUT_SCANCODE_D;
+        case 0x08: return BSP_INPUT_SCANCODE_E;
+        case 0x09: return BSP_INPUT_SCANCODE_F;
+        case 0x0A: return BSP_INPUT_SCANCODE_G;
+        case 0x0B: return BSP_INPUT_SCANCODE_H;
+        case 0x0C: return BSP_INPUT_SCANCODE_I;
+        case 0x0D: return BSP_INPUT_SCANCODE_J;
+        case 0x0E: return BSP_INPUT_SCANCODE_K;
+        case 0x0F: return BSP_INPUT_SCANCODE_L;
+        case 0x10: return BSP_INPUT_SCANCODE_M;
+        case 0x11: return BSP_INPUT_SCANCODE_N;
+        case 0x12: return BSP_INPUT_SCANCODE_O;
+        case 0x13: return BSP_INPUT_SCANCODE_P;
+        case 0x14: return BSP_INPUT_SCANCODE_Q;
+        case 0x15: return BSP_INPUT_SCANCODE_R;
+        case 0x16: return BSP_INPUT_SCANCODE_S;
+        case 0x17: return BSP_INPUT_SCANCODE_T;
+        case 0x18: return BSP_INPUT_SCANCODE_U;
+        case 0x19: return BSP_INPUT_SCANCODE_V;
+        case 0x1A: return BSP_INPUT_SCANCODE_W;
+        case 0x1B: return BSP_INPUT_SCANCODE_X;
+        case 0x1C: return BSP_INPUT_SCANCODE_Y;
+        case 0x1D: return BSP_INPUT_SCANCODE_Z;
+        case 0x1E: return BSP_INPUT_SCANCODE_1;
+        case 0x1F: return BSP_INPUT_SCANCODE_2;
+        case 0x20: return BSP_INPUT_SCANCODE_3;
+        case 0x21: return BSP_INPUT_SCANCODE_4;
+        case 0x22: return BSP_INPUT_SCANCODE_5;
+        case 0x23: return BSP_INPUT_SCANCODE_6;
+        case 0x24: return BSP_INPUT_SCANCODE_7;
+        case 0x25: return BSP_INPUT_SCANCODE_8;
+        case 0x26: return BSP_INPUT_SCANCODE_9;
+        case 0x27: return BSP_INPUT_SCANCODE_0;
+        case 0x28: return BSP_INPUT_SCANCODE_ENTER;
+        case 0x29: return BSP_INPUT_SCANCODE_ESC;
+        case 0x2A: return BSP_INPUT_SCANCODE_BACKSPACE;
+        case 0x2B: return BSP_INPUT_SCANCODE_TAB;
+        case 0x2C: return BSP_INPUT_SCANCODE_SPACE;
+        case 0x2D: return BSP_INPUT_SCANCODE_MINUS;
+        case 0x2E: return BSP_INPUT_SCANCODE_EQUAL;
+        case 0x2F: return BSP_INPUT_SCANCODE_LEFTBRACE;
+        case 0x30: return BSP_INPUT_SCANCODE_RIGHTBRACE;
+        case 0x31: return BSP_INPUT_SCANCODE_BACKSLASH;
+        case 0x33: return BSP_INPUT_SCANCODE_SEMICOLON;
+        case 0x34: return BSP_INPUT_SCANCODE_APOSTROPHE;
+        case 0x35: return BSP_INPUT_SCANCODE_GRAVE;
+        case 0x36: return BSP_INPUT_SCANCODE_COMMA;
+        case 0x37: return BSP_INPUT_SCANCODE_DOT;
+        case 0x38: return BSP_INPUT_SCANCODE_SLASH;
+        case 0x39: return BSP_INPUT_SCANCODE_CAPSLOCK;
+        case 0x3A: return BSP_INPUT_SCANCODE_F1;
+        case 0x3B: return BSP_INPUT_SCANCODE_F2;
+        case 0x3C: return BSP_INPUT_SCANCODE_F3;
+        case 0x3D: return BSP_INPUT_SCANCODE_F4;
+        case 0x3E: return BSP_INPUT_SCANCODE_F5;
+        case 0x3F: return BSP_INPUT_SCANCODE_F6;
+        case 0x40: return BSP_INPUT_SCANCODE_F7;
+        case 0x41: return BSP_INPUT_SCANCODE_F8;
+        case 0x42: return BSP_INPUT_SCANCODE_F9;
+        case 0x43: return BSP_INPUT_SCANCODE_F10;
+        case 0x44: return BSP_INPUT_SCANCODE_F11;
+        case 0x45: return BSP_INPUT_SCANCODE_F12;
+        case 0x49: return BSP_INPUT_SCANCODE_ESCAPED_GREY_INSERT;
+        case 0x4A: return BSP_INPUT_SCANCODE_ESCAPED_GREY_HOME;
+        case 0x4B: return BSP_INPUT_SCANCODE_ESCAPED_GREY_PGUP;
+        case 0x4C: return BSP_INPUT_SCANCODE_ESCAPED_GREY_DEL;
+        case 0x4D: return BSP_INPUT_SCANCODE_ESCAPED_GREY_END;
+        case 0x4E: return BSP_INPUT_SCANCODE_ESCAPED_GREY_PGDN;
+        case 0x4F: return BSP_INPUT_SCANCODE_ESCAPED_GREY_RIGHT;
+        case 0x50: return BSP_INPUT_SCANCODE_ESCAPED_GREY_LEFT;
+        case 0x51: return BSP_INPUT_SCANCODE_ESCAPED_GREY_DOWN;
+        case 0x52: return BSP_INPUT_SCANCODE_ESCAPED_GREY_UP;
+        case 0x54: return BSP_INPUT_SCANCODE_ESCAPED_GREY_KPSLASH;
+        case 0x55: return BSP_INPUT_SCANCODE_KPASTERISK;
+        case 0x56: return BSP_INPUT_SCANCODE_KPMINUS;
+        case 0x57: return BSP_INPUT_SCANCODE_KPPLUS;
+        case 0x58: return BSP_INPUT_SCANCODE_ESCAPED_KPENTER;
+        case 0x59: return BSP_INPUT_SCANCODE_KP1;
+        case 0x5A: return BSP_INPUT_SCANCODE_KP2;
+        case 0x5B: return BSP_INPUT_SCANCODE_KP3;
+        case 0x5C: return BSP_INPUT_SCANCODE_KP4;
+        case 0x5D: return BSP_INPUT_SCANCODE_KP5;
+        case 0x5E: return BSP_INPUT_SCANCODE_KP6;
+        case 0x5F: return BSP_INPUT_SCANCODE_KP7;
+        case 0x60: return BSP_INPUT_SCANCODE_KP8;
+        case 0x61: return BSP_INPUT_SCANCODE_KP9;
+        case 0x62: return BSP_INPUT_SCANCODE_KP0;
+        case 0x63: return BSP_INPUT_SCANCODE_KPDOT;
+        default: return BSP_INPUT_SCANCODE_NONE;
+    }
+}
+
+static void send_scancode(uint32_t scancode, bool pressed) {
+    if (scancode == BSP_INPUT_SCANCODE_NONE || bsp_event_queue == NULL) {
+        return;
+    }
+    bsp_input_event_t event = {
+        .type                   = INPUT_EVENT_TYPE_SCANCODE,
+        .args_scancode.scancode = scancode | (pressed ? 0 : BSP_INPUT_SCANCODE_RELEASE_MODIFIER),
+    };
+    xQueueSend(bsp_event_queue, &event, 0);
+}
+
+/// Modifier bits of a boot keyboard report, in bit order
+static const uint32_t modifier_scancodes[8] = {
+    BSP_INPUT_SCANCODE_LEFTCTRL,       BSP_INPUT_SCANCODE_LEFTSHIFT,     BSP_INPUT_SCANCODE_LEFTALT,
+    BSP_INPUT_SCANCODE_ESCAPED_LEFTMETA, BSP_INPUT_SCANCODE_ESCAPED_RCTRL, BSP_INPUT_SCANCODE_RIGHTSHIFT,
+    BSP_INPUT_SCANCODE_ESCAPED_RALT,   BSP_INPUT_SCANCODE_ESCAPED_RIGHTMETA,
+};
+
 /**
  * @brief Key Event. Key event with the key code, state and modifier.
  *
@@ -376,16 +501,7 @@ static inline bool hid_keyboard_get_char(uint8_t modifier, uint8_t key_code, uns
  *
  */
 static void key_event_callback(key_event_t* key_event) {
-    unsigned char key_char;
-
-    if (KEY_STATE_PRESSED == key_event->state) {
-        if (hid_keyboard_get_char(key_event->modifier, key_event->key_code, &key_char)) {
-
-            ESP_LOGI(TAG, "Keyboard event %c (%02X)", key_char, key_event->key_code);
-
-            // send_keyboard_event(key_char, NULL, key_event->modifier);
-        }
-    }
+    send_scancode(usage_to_scancode(key_event->key_code), key_event->state == KEY_STATE_PRESSED);
 }
 
 /**
@@ -413,7 +529,22 @@ static void hid_host_keyboard_report_callback(const uint8_t* data, size_t length
     }
 
     static uint8_t prev_keys[HID_KEYBOARD_KEY_MAX] = {0};
+    static uint8_t prev_modifiers                  = 0;
     key_event_t    key_event;
+
+    // Too many keys at once: the report says so in every slot and holds no real state. Treating
+    // it as one would release every held key.
+    if (kb_report->key[0] == HID_KEY_ROLLOVER) {
+        return;
+    }
+
+    uint8_t modifiers_changed = kb_report->modifier.val ^ prev_modifiers;
+    for (int bit = 0; bit < 8; bit++) {
+        if (modifiers_changed & (1u << bit)) {
+            send_scancode(modifier_scancodes[bit], (kb_report->modifier.val & (1u << bit)) != 0);
+        }
+    }
+    prev_modifiers = kb_report->modifier.val;
 
     for (int i = 0; i < HID_KEYBOARD_KEY_MAX; i++) {
 
@@ -474,9 +605,18 @@ static void hid_host_interface_callback(hid_host_device_handle_t         hid_dev
             ESP_LOGI(TAG, "HID Device, protocol '%s' DISCONNECTED", hid_proto_name_str[dev_params.proto]);
             ESP_ERROR_CHECK(hid_host_device_close(hid_device_handle));
             release_held_buttons();
+            taskENTER_CRITICAL(&hid_state_lock);
             hid_state.sequence++;
             hid_state.device_connected = false;
-            hid_state.sequence++;
+            if (HID_SUBCLASS_BOOT_INTERFACE != dev_params.sub_class) {
+                // The pad is gone: forget its last report, so a keyboard that connects later does
+                // not bring a stale stick position back to life.
+                hid_state.gamepad_seen = false;
+                memset((void*)&hid_state.gamepad, 0, sizeof(hid_state.gamepad));
+                hid_state.gamepad.lx = hid_state.gamepad.ly = 128;
+                hid_state.gamepad.rx = hid_state.gamepad.ry = 128;
+            }
+            taskEXIT_CRITICAL(&hid_state_lock);
             break;
         case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
             ESP_LOGI(TAG, "HID Device, protocol '%s' TRANSFER_ERROR", hid_proto_name_str[dev_params.proto]);
@@ -545,6 +685,7 @@ static void hid_host_device_event(hid_host_device_handle_t hid_device_handle, co
             ESP_LOGI(TAG, "VID:PID %04X:%04X\tManufacturer: %s\tProduct: %s", info.VID, info.PID, manufacturer,
                      product);
 
+            taskENTER_CRITICAL(&hid_state_lock);
             hid_state.sequence++;
             hid_state.device_connected = true;
             hid_state.vid              = info.VID;
@@ -552,7 +693,7 @@ static void hid_host_device_event(hid_host_device_handle_t hid_device_handle, co
             strlcpy((char*)hid_state.protocol, hid_proto_name_str[dev_params.proto], sizeof(hid_state.protocol));
             strlcpy((char*)hid_state.manufacturer, manufacturer, sizeof(hid_state.manufacturer));
             strlcpy((char*)hid_state.product, product, sizeof(hid_state.product));
-            hid_state.sequence++;
+            taskEXIT_CRITICAL(&hid_state_lock);
 
             size_t         desc_len = 0;
             const uint8_t* desc     = hid_host_get_report_descriptor(hid_device_handle, &desc_len);
@@ -591,8 +732,7 @@ static void hid_host_device_event(hid_host_device_handle_t hid_device_handle, co
  */
 static void hid_client_task(void* arg) {
     app_event_queue_t evt_queue;
-
-    xTaskNotifyGive(arg);
+    (void)arg;
 
     ESP_LOGI(TAG, "HID Driver installed");
 
@@ -683,11 +823,16 @@ esp_err_t badge_hid_init(QueueHandle_t event_queue) {
      * Create usb_lib_task to:
      * - initialize USB Host library
      */
-    task_created = xTaskCreatePinnedToCore(usb_lib_task, "usb_events", 4096, xTaskGetCurrentTaskHandle(), 2, NULL, 0);
+    // Core 1: core 0 runs the game, and these tasks write the state the game reads.
+    task_created = xTaskCreatePinnedToCore(usb_lib_task, "usb_events", 4096, xTaskGetCurrentTaskHandle(), 2, NULL, 1);
     assert(task_created == pdTRUE);
 
-    // Wait for notification from usb_lib_task to proceed
-    ulTaskNotifyTake(false, 1000);
+    // Wait for usb_lib_task to install the host. It either notifies or aborts in ESP_ERROR_CHECK,
+    // so this cannot hang, and waiting for good means this task outlives the notify.
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    // Before the driver is installed, so a device callback that fires early has a queue to post to.
+    hid_event_queue = xQueueCreate(10, sizeof(app_event_queue_t));
 
     /*
      * HID host driver configuration
@@ -697,16 +842,13 @@ esp_err_t badge_hid_init(QueueHandle_t event_queue) {
     const hid_host_driver_config_t hid_host_driver_config = {.create_background_task = true,
                                                              .task_priority          = 5,
                                                              .stack_size             = 4096,
-                                                             .core_id                = 0,
+                                                             .core_id                = 1,
                                                              .callback               = hid_host_device_callback,
                                                              .callback_arg           = NULL};
 
     ESP_ERROR_CHECK(hid_host_install(&hid_host_driver_config));
 
-    hid_event_queue = xQueueCreate(10, sizeof(app_event_queue_t));
-
-    task_created =
-        xTaskCreatePinnedToCore(hid_client_task, "hid_events", 4096, xTaskGetCurrentTaskHandle(), 2, NULL, 0);
+    task_created = xTaskCreatePinnedToCore(hid_client_task, "hid_events", 4096, NULL, 2, NULL, 1);
     assert(task_created == pdTRUE);
 
     ESP_LOGI(TAG, "Subsystem initialized");

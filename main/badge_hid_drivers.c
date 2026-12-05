@@ -110,7 +110,9 @@ mouse_report_t parse_mouse_report(const uint8_t* const data, const int length, c
 }
 
 gamepad_report_t parse_gamepad_report(const uint8_t* const data, const int length, const hid_gamepad_t* pad) {
-    gamepad_report_t report = {0};
+    // Sticks centred, so a report that cannot be decoded never reads as pushed hard up-left.
+    // `valid` stays false until the report has been decoded.
+    gamepad_report_t report = {.lx = 128, .ly = 128, .rx = 128, .ry = 128};
 
     if (!hid_gamepad_is_open(pad)) {
         ESP_LOGW(TAG, "No layout for gamepad!");
@@ -167,6 +169,7 @@ gamepad_report_t parse_gamepad_report(const uint8_t* const data, const int lengt
     report.lt = axis_to_byte(body, left, &pad->layout.brake);
     report.rt = axis_to_byte(body, left, &pad->layout.accelerator);
 
+    report.valid = true;
     return report;
 }
 
