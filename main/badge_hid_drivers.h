@@ -76,6 +76,10 @@ typedef struct {
     /// the pad calls that one Button n+1. Handy for working out what an unfamiliar pad calls its
     /// buttons, and for anything the names above have no room for.
     uint32_t usage_buttons;
+
+    /// False when the report was not a gamepad input report (another part of the device, or no
+    /// layout yet). Everything else is then neutral and should be ignored.
+    bool valid;
 } gamepad_report_t;
 
 /// @brief One mouse report
