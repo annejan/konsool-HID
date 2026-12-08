@@ -101,8 +101,9 @@ void hid_host_device_callback(hid_host_device_handle_t hid_device_handle, const 
 
     ESP_LOGI(TAG, "Event");
 
-    if (hid_event_queue) {
-        xQueueSend(hid_event_queue, &evt_queue, 0);
+    QueueHandle_t queue = hid_event_queue;  // read once: shutdown clears it from another task
+    if (queue) {
+        xQueueSend(queue, &evt_queue, 0);
     } else {
         ESP_LOGW(TAG, "Event queue not found!");
     }
@@ -615,6 +616,11 @@ static void hid_host_interface_callback(hid_host_device_handle_t         hid_dev
                 memset((void*)&hid_state.gamepad, 0, sizeof(hid_state.gamepad));
                 hid_state.gamepad.lx = hid_state.gamepad.ly = 128;
                 hid_state.gamepad.rx = hid_state.gamepad.ry = 128;
+            } else if (HID_PROTOCOL_MOUSE == dev_params.proto) {
+                // The mouse is gone, and it sends no report for the buttons that were down:
+                // let go of them here, or a reader of the state sees them down for ever. The
+                // distance it travelled stays, a reader counts on from there.
+                memset((void*)&hid_state.mouse, 0, sizeof(hid_state.mouse));
             }
             taskEXIT_CRITICAL(&hid_state_lock);
             break;
@@ -760,10 +766,13 @@ static void hid_client_task(void* arg) {
 
     ESP_LOGI(TAG, "HID Driver uninstall");
     ESP_ERROR_CHECK(hid_host_uninstall());
+    // Nothing may post to the queue from now on. It is not deleted: a device
+    // callback in the USB task can have read the handle just before, and
+    // posting to a deleted queue asserts. That happened on exit, when the USB
+    // power goes off. Leaving these few bytes is the cheaper way.
     QueueHandle_t queue = hid_event_queue;
-    hid_event_queue     = NULL;  // Nothing may post to it once it is gone
+    hid_event_queue     = NULL;
     xQueueReset(queue);
-    vQueueDelete(queue);
 
     // A FreeRTOS task may not return. Falling off the end here aborts the whole firmware with
     // "Task hid_events should not return", which is a poor way to finish shutting down cleanly.
@@ -784,23 +793,30 @@ static void usb_lib_task(void* arg) {
     ESP_ERROR_CHECK(usb_host_install(&host_config));
     xTaskNotifyGive(arg);
 
+    // The host stays up until the HID driver is uninstalled (badge_hid_deinit()), which
+    // deregisters the last client: NO_CLIENTS. ALL_FREE alone only means the last device was
+    // unplugged; leaving then uninstalled the host with the HID client still registered, which
+    // aborted the firmware on every unplug. Found by the Descent port for the Tanmatsu.
+    bool freeing = false;
     while (true) {
-        uint32_t event_flags;
+        uint32_t event_flags = 0;
         usb_host_lib_handle_events(portMAX_DELAY, &event_flags);
-        // In this example, there is only one client registered
-        // So, once we deregister the client, this call must succeed with ESP_OK
         if (event_flags & USB_HOST_LIB_EVENT_FLAGS_NO_CLIENTS) {
             // Freeing the devices is not necessarily done by the time this returns: a device that
             // is still being closed leaves ESP_ERR_NOT_FINISHED behind and ALL_FREE follows once
-            // it is gone. Only a real error is worth aborting the firmware over.
+            // it is gone.
             esp_err_t res = usb_host_device_free_all();
             if (res == ESP_ERR_NOT_FINISHED) {
+                freeing = true;
                 continue;  // Wait for USB_HOST_LIB_EVENT_FLAGS_ALL_FREE
             }
-            ESP_ERROR_CHECK(res);
+            if (res != ESP_OK) {
+                ESP_LOGE(TAG, "usb_host_device_free_all failed: %s", esp_err_to_name(res));
+                continue;
+            }
             break;
         }
-        if (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
+        if (freeing && (event_flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE)) {
             break;
         }
     }
@@ -808,7 +824,10 @@ static void usb_lib_task(void* arg) {
     ESP_LOGI(TAG, "USB shutdown");
     // Clean up USB Host
     vTaskDelay(10);  // Short delay to allow clients clean-up
-    ESP_ERROR_CHECK(usb_host_uninstall());
+    esp_err_t res = usb_host_uninstall();
+    if (res != ESP_OK) {
+        ESP_LOGE(TAG, "usb_host_uninstall failed: %s", esp_err_to_name(res));
+    }
     vTaskDelete(NULL);
 }
 
