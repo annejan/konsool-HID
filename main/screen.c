@@ -1,0 +1,470 @@
+/*
+ * What the panel shows: the gamepad, the mouse, the last input events and what is plugged in.
+ *
+ * Nothing in here talks to the badge. It draws into a pax buffer it is handed, so the same code
+ * can be rendered on a PC (see tools/screenshot) to look at a change without a badge.
+ *
+ * SPDX-FileCopyrightText: 2025 Badge.Team
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "screen.h"
+#include <stdio.h>
+#include <string.h>
+#include "pax_fonts.h"
+#include "pax_gfx.h"
+#include "pax_text.h"
+
+static pax_buf_t* fb              = NULL;
+static char       device_name[32] = {0};
+
+// Paper and ink, with one accent that means "this is happening right now"
+#define COL_BG     0xFFF3F3F0
+#define COL_CARD   0xFFFFFFFF
+#define COL_INK    0xFF1B1B1B
+#define COL_SOFT   0xFF8C8C86
+#define COL_LINE   0xFFD9D9D3
+#define COL_ACCENT 0xFFE23A2E
+
+// One line per kind of input event the BSP delivers, so a device that only speaks one of them
+// still shows what the others are missing
+
+static char const* const event_title[SCREEN_EVENT_COUNT] = {"Keyboard", "Navigation", "Action", "Scancode"};
+static char              event_line[SCREEN_EVENT_COUNT][48];
+static int               event_latest = -1;
+
+
+/// A card with a heading. Returns the top of the space left to draw in.
+static float card(float x, float y, float w, float h, char const* title) {
+    pax_draw_round_rect(fb, COL_CARD, x, y, w, h, 10);
+    pax_outline_round_rect(fb, COL_LINE, x, y, w, h, 10);
+    pax_draw_text(fb, COL_SOFT, pax_font_saira_regular, 15, x + 14, y + 8, title);
+    return y + 32;
+}
+
+/// A key, a button, a mouse button: filled when it is down, an outline when it is not
+static void key_rect(float x, float y, float w, float h, float radius, bool down) {
+    pax_draw_round_rect(fb, down ? COL_ACCENT : COL_LINE, x, y, w, h, radius);
+    if (!down) {
+        pax_outline_round_rect(fb, COL_SOFT, x, y, w, h, radius);
+    }
+}
+
+static void key_circle(float cx, float cy, float r, bool down, char const* label) {
+    pax_draw_circle(fb, down ? COL_ACCENT : COL_LINE, cx, cy, r);
+    if (!down) {
+        pax_outline_circle(fb, COL_SOFT, cx, cy, r);
+    }
+    if (label != NULL) {
+        pax_vec2f size = pax_text_size(pax_font_saira_regular, 15, label);
+        pax_draw_text(fb, down ? COL_CARD : COL_INK, pax_font_saira_regular, 15, cx - size.x / 2, cy - size.y / 2,
+                      label);
+    }
+}
+
+/// One analog stick: a ring, a knob where the stick is standing, a dot where the centre is
+static void draw_stick(float cx, float cy, float r, uint8_t ax, uint8_t ay, bool pressed, char const* label) {
+    pax_draw_circle(fb, COL_BG, cx, cy, r);
+    pax_outline_circle(fb, pressed ? COL_ACCENT : COL_SOFT, cx, cy, r);
+    pax_draw_circle(fb, COL_LINE, cx, cy, 2);
+
+    float const reach = r - 10;
+    float const dx    = ((float)ax - 128.0f) / 128.0f * reach;
+    float const dy    = ((float)ay - 128.0f) / 128.0f * reach;
+    pax_draw_circle(fb, pressed ? COL_ACCENT : COL_INK, cx + dx, cy + dy, 8);
+
+    pax_vec2f size = pax_text_size(pax_font_sky_mono, 12, label);
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 12, cx - size.x / 2, cy + r + 4, label);
+}
+
+/// What a pad calls the buttons this project has generic names for
+typedef struct {
+    char const* select;
+    char const* start;
+    char const* l4;
+    char const* r4;
+} button_names_t;
+
+static button_names_t button_names(badge_hid_state_t const* state) {
+    if (state->vid == 0x18D1 && state->pid == 0x9400) {
+        return (button_names_t){"options", "menu", "assist", "capture"};
+    }
+    switch (state->gamepad.numbering) {
+        case GAMEPAD_NUMBERING_PLAYSTATION:
+            return (button_names_t){"share", "options", "pad", "mute"};
+        case GAMEPAD_NUMBERING_DUALSHOCK3:
+            return (button_names_t){"select", "start", "L4", "R4"};
+        case GAMEPAD_NUMBERING_STANDARD:
+        default:
+            return (button_names_t){"select", "start", "L4", "R4"};
+    }
+}
+
+typedef enum {
+    SYMBOL_TRIANGLE,
+    SYMBOL_CIRCLE,
+    SYMBOL_CROSS,
+    SYMBOL_SQUARE,
+} symbol_t;
+
+/// A PlayStation face button, with its shape drawn on it rather than a letter
+static void key_symbol(float cx, float cy, float r, bool down, symbol_t symbol) {
+    key_circle(cx, cy, r, down, NULL);
+    pax_col_t const ink  = down ? COL_CARD : COL_INK;
+    float const     size = r * 0.45f;
+    switch (symbol) {
+        case SYMBOL_TRIANGLE:
+            pax_outline_tri(fb, ink, cx, cy - size, cx - size, cy + size * 0.75f, cx + size, cy + size * 0.75f);
+            break;
+        case SYMBOL_CIRCLE:
+            pax_outline_circle(fb, ink, cx, cy, size);
+            break;
+        case SYMBOL_CROSS:
+            pax_draw_line(fb, ink, cx - size, cy - size, cx + size, cy + size);
+            pax_draw_line(fb, ink, cx - size, cy + size, cx + size, cy - size);
+            break;
+        case SYMBOL_SQUARE:
+            pax_outline_rect(fb, ink, cx - size * 0.85f, cy - size * 0.85f, size * 1.7f, size * 1.7f);
+            break;
+    }
+}
+
+/// A shoulder button with its trigger above it: the trigger fills as it is pulled in, and its
+/// outline lights up when the pad also reports it as a button
+static void draw_shoulder(float x, float y, float w, uint8_t trigger, bool trigger_down, bool shoulder_down,
+                          char const* trigger_label, char const* shoulder_label, bool label_left) {
+    float const bar_h = 14;
+    pax_draw_round_rect(fb, COL_BG, x, y, w, bar_h, 7);
+    float const filled = w * (float)trigger / 255.0f;
+    if (filled > 6) {
+        pax_draw_round_rect(fb, COL_ACCENT, x, y, filled, bar_h, 7);
+    }
+    pax_outline_round_rect(fb, trigger_down ? COL_ACCENT : COL_SOFT, x, y, w, bar_h, 7);
+
+    key_rect(x, y + bar_h + 8, w, 14, 7, shoulder_down);
+
+    float const label_x = label_left ? x - 26 : x + w + 8;
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 12, label_x, y + 1, trigger_label);
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 12, label_x, y + bar_h + 9, shoulder_label);
+}
+
+/// A small round button with its name under it
+static void center_button(float cx, float cy, float r, bool down, char const* label) {
+    key_circle(cx, cy, r, down, NULL);
+    pax_vec2f size = pax_text_size(pax_font_sky_mono, 11, label);
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 11, cx - size.x / 2, cy + r + 3, label);
+}
+
+static void draw_gamepad(float x, float y, float w, float h, badge_hid_state_t const* state) {
+    float const top = card(x, y, w, h, state->gamepad_seen ? "Gamepad" : "Gamepad - nothing connected");
+
+    gamepad_report_t const* g     = &state->gamepad;
+    button_names_t const    names = button_names(state);
+    float const             cx    = x + w / 2;
+
+    // Triggers and shoulders above the body, where a hand finds them
+    float const shoulder_w = 92;
+    draw_shoulder(x + 50, top + 2, shoulder_w, g->lt, g->buttons.l2, g->buttons.l1, "L2", "L1", true);
+    draw_shoulder(x + w - 50 - shoulder_w, top + 2, shoulder_w, g->rt, g->buttons.r2, g->buttons.r1, "R2", "R1",
+                  false);
+
+    // The body: a slab with a grip hanging off each end. Every shape is drawn a little larger in
+    // the outline colour first and then filled, so the outline runs round the whole silhouette.
+    float const body_x = x + 28;
+    float const body_y = top + 50;
+    float const body_w = w - 56;
+    float const body_h = 132;
+    float const grip_r = 58;
+    float const grip_y = body_y + body_h - 8;
+    float const grip_l = x + w * 0.22f;
+    float const grip_r_x = x + w * 0.78f;
+
+    pax_draw_round_rect(fb, COL_SOFT, body_x - 1.5f, body_y - 1.5f, body_w + 3, body_h + 3, 44);
+    pax_draw_circle(fb, COL_SOFT, grip_l, grip_y, grip_r + 1.5f);
+    pax_draw_circle(fb, COL_SOFT, grip_r_x, grip_y, grip_r + 1.5f);
+    pax_draw_round_rect(fb, COL_BG, body_x, body_y, body_w, body_h, 43);
+    pax_draw_circle(fb, COL_BG, grip_l, grip_y, grip_r);
+    pax_draw_circle(fb, COL_BG, grip_r_x, grip_y, grip_r);
+
+    // The d-pad, which is whichever of the hat switch, the stick or four buttons the pad has
+    float const dpad_cx = x + w * 0.21f;
+    float const dpad_cy = body_y + 52;
+    float const arm     = 20;
+    float const thick   = 20;
+    key_rect(dpad_cx - thick / 2, dpad_cy - arm - thick / 2, thick, arm, 4, g->dpad_up);
+    key_rect(dpad_cx - thick / 2, dpad_cy + thick / 2, thick, arm, 4, g->dpad_down);
+    key_rect(dpad_cx - arm - thick / 2, dpad_cy - thick / 2, arm, thick, 4, g->dpad_left);
+    key_rect(dpad_cx + thick / 2, dpad_cy - thick / 2, arm, thick, 4, g->dpad_right);
+    pax_draw_rect(fb, COL_LINE, dpad_cx - thick / 2, dpad_cy - thick / 2, thick, thick);
+
+    // Face buttons, in the diamond everybody expects
+    float const face_cx = x + w * 0.79f;
+    float const face_cy = dpad_cy;
+    float const spread  = 27;
+    if (g->numbering == GAMEPAD_NUMBERING_STANDARD) {
+        key_circle(face_cx, face_cy - spread, 14, g->buttons.y, "Y");
+        key_circle(face_cx - spread, face_cy, 14, g->buttons.x, "X");
+        key_circle(face_cx + spread, face_cy, 14, g->buttons.b, "B");
+        key_circle(face_cx, face_cy + spread, 14, g->buttons.a, "A");
+    } else {
+        key_symbol(face_cx, face_cy - spread, 14, g->buttons.y, SYMBOL_TRIANGLE);
+        key_symbol(face_cx - spread, face_cy, 14, g->buttons.x, SYMBOL_SQUARE);
+        key_symbol(face_cx + spread, face_cy, 14, g->buttons.b, SYMBOL_CIRCLE);
+        key_symbol(face_cx, face_cy + spread, 14, g->buttons.a, SYMBOL_CROSS);
+    }
+
+    // The middle: select, home and start in a row, and the pad's extra two under them
+    float const mid_y = body_y + 30;
+    center_button(cx - 44, mid_y, 8, g->buttons.select, names.select);
+    center_button(cx + 44, mid_y, 8, g->buttons.start, names.start);
+    key_circle(cx, mid_y + 2, 13, g->buttons.home, NULL);
+    pax_draw_circle(fb, g->buttons.home ? COL_CARD : COL_SOFT, cx, mid_y + 2, 4);
+    center_button(cx - 32, mid_y + 46, 7, g->buttons.l4, names.l4);
+    center_button(cx + 32, mid_y + 46, 7, g->buttons.r4, names.r4);
+
+    // The sticks, low and inboard, with their own presses
+    float const stick_cy = body_y + body_h - 4;
+    draw_stick(x + w * 0.35f, stick_cy, 27, g->lx, g->ly, g->buttons.l3, "L3");
+    draw_stick(x + w * 0.65f, stick_cy, 27, g->rx, g->ry, g->buttons.r3, "R3");
+
+    // The numbers the pad gives its own buttons, so an unfamiliar one can be worked out by
+    // pressing them one at a time
+    char  extra[64];
+    char* p    = extra;
+    char* end  = extra + sizeof(extra);
+    p         += snprintf(p, end - p, "HID buttons down:");
+    bool any   = false;
+    for (int u = 1; u <= 32 && p < end; u++) {
+        if (g->usage_buttons & ((uint32_t)1 << (u - 1))) {
+            p   += snprintf(p, end - p, " %d", u);
+            any  = true;
+        }
+    }
+    if (!any) {
+        snprintf(p, end - p, " none");
+    }
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 12, x + 14, y + h - 18, extra);
+}
+
+static void draw_mouse(float x, float y, float w, float h, badge_hid_state_t const* state) {
+    float const top = card(x, y, w, h, state->mouse_seen ? "Mouse" : "Mouse - nothing connected");
+
+    mouse_report_t const* m = &state->mouse;
+
+    // The mouse itself: a body with two buttons and a wheel, which is also the middle button
+    float const body_w = 58;
+    float const body_h = h - (top - y) - 12;
+    float const body_x = x + 18;
+    float const body_y = top;
+
+    pax_draw_round_rect(fb, COL_BG, body_x, body_y, body_w, body_h, 26);
+    pax_outline_round_rect(fb, COL_SOFT, body_x, body_y, body_w, body_h, 26);
+
+    float const button_h = body_h * 0.42f;
+    if (m->buttons.button1) {
+        pax_draw_round_rect(fb, COL_ACCENT, body_x + 2, body_y + 2, body_w / 2 - 3, button_h, 14);
+    }
+    if (m->buttons.button2) {
+        pax_draw_round_rect(fb, COL_ACCENT, body_x + body_w / 2 + 1, body_y + 2, body_w / 2 - 3, button_h, 14);
+    }
+    pax_draw_line(fb, COL_SOFT, body_x + body_w / 2, body_y + 4, body_x + body_w / 2, body_y + button_h);
+    pax_draw_line(fb, COL_SOFT, body_x + 4, body_y + button_h, body_x + body_w - 4, body_y + button_h);
+    key_rect(body_x + body_w / 2 - 5, body_y + 8, 10, 20, 5, m->buttons.button3);
+
+    // How far it has travelled, and how far the wheel has turned
+    char        text[32];
+    float const text_x = body_x + body_w + 16;
+    float       text_y = top + 2;
+    snprintf(text, sizeof(text), "x     %d", state->mouse_x);
+    pax_draw_text(fb, COL_INK, pax_font_sky_mono, 12, text_x, text_y, text);
+    snprintf(text, sizeof(text), "y     %d", state->mouse_y);
+    pax_draw_text(fb, COL_INK, pax_font_sky_mono, 12, text_x, text_y += 18, text);
+    snprintf(text, sizeof(text), "wheel %d", state->mouse_scroll);
+    pax_draw_text(fb, COL_INK, pax_font_sky_mono, 12, text_x, text_y += 18, text);
+    snprintf(text, sizeof(text), "tilt  %d", state->mouse_tilt);
+    pax_draw_text(fb, COL_INK, pax_font_sky_mono, 12, text_x, text_y += 18, text);
+
+    // Where the mouse has walked to, so the axes can be checked by moving it about. Counts are
+    // scaled down to keep a desk sized sweep on the card, and clamped so it cannot walk off.
+    float const pad_h = body_h;
+    float const pad_w = pad_h;
+    float const pad_x = x + w - pad_w - 14;
+    float const pad_y = top;
+    pax_draw_round_rect(fb, COL_BG, pad_x, pad_y, pad_w, pad_h, 6);
+    pax_outline_round_rect(fb, COL_LINE, pad_x, pad_y, pad_w, pad_h, 6);
+
+    float const pad_cx = pad_x + pad_w / 2;
+    float const pad_cy = pad_y + pad_h / 2;
+    pax_draw_line(fb, COL_LINE, pad_x + 6, pad_cy, pad_x + pad_w - 6, pad_cy);
+    pax_draw_line(fb, COL_LINE, pad_cx, pad_y + 6, pad_cx, pad_y + pad_h - 6);
+
+    float const reach_x = pad_w / 2 - 8;
+    float const reach_y = pad_h / 2 - 8;
+    float       px      = (float)state->mouse_x / 6.0f;
+    float       py      = (float)state->mouse_y / 6.0f;
+    px                  = px > reach_x ? reach_x : (px < -reach_x ? -reach_x : px);
+    py                  = py > reach_y ? reach_y : (py < -reach_y ? -reach_y : py);
+
+    pax_draw_circle(fb, COL_LINE, pad_cx, pad_cy, 3);
+    pax_draw_circle(fb, COL_ACCENT, pad_cx + px, pad_cy + py, 5);
+}
+
+static void draw_events(float x, float y, float w, float h) {
+    float const top = card(x, y, w, h, "Last event of each kind");
+
+    float const row_h = (h - (top - y) - 10) / SCREEN_EVENT_COUNT;
+    for (int i = 0; i < SCREEN_EVENT_COUNT; i++) {
+        float const row_y = top + i * row_h;
+        if (i == event_latest) {
+            pax_draw_round_rect(fb, COL_BG, x + 8, row_y - 2, w - 16, row_h - 2, 5);
+            pax_draw_round_rect(fb, COL_ACCENT, x + 8, row_y - 2, 3, row_h - 2, 2);
+        }
+        pax_draw_text(fb, COL_INK, pax_font_saira_regular, 15, x + 18, row_y, event_title[i]);
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + 18, row_y + 17, event_line[i]);
+    }
+}
+
+/// What is plugged in, or that nothing is
+static void draw_device_strip(float x, float y, float w, float h, badge_hid_state_t const* state) {
+    pax_draw_round_rect(fb, COL_CARD, x, y, w, h, 8);
+    pax_outline_round_rect(fb, COL_LINE, x, y, w, h, 8);
+    pax_draw_circle(fb, state->device_connected ? COL_ACCENT : COL_LINE, x + 16, y + h / 2, 5);
+
+    char text[96];
+    if (state->device_connected) {
+        char const* product = state->product[0] != '\0' ? state->product : "unnamed device";
+        if (state->manufacturer[0] != '\0') {
+            snprintf(text, sizeof(text), "%s  %s", state->manufacturer, product);
+        } else {
+            snprintf(text, sizeof(text), "%s", product);
+        }
+    } else {
+        snprintf(text, sizeof(text), "Nothing connected, plug in a keyboard, mouse or gamepad");
+    }
+    pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 30, y + h / 2 - 10, text);
+
+    if (state->device_connected) {
+        char const* kind = strcmp(state->protocol, "NONE") == 0 ? "HID" : state->protocol;
+        snprintf(text, sizeof(text), "%s   %04X:%04X", kind, state->vid, state->pid);
+        pax_vec2f size = pax_text_size(pax_font_sky_mono, 13, text);
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + w - 14 - size.x, y + h / 2 - 8, text);
+    }
+}
+
+typedef struct {
+    float x, y, w, h;
+} rect_t;
+
+static rect_t rect_strip, rect_pad, rect_mouse, rect_events;
+
+/// Everything the panel shows that never changes: the paper, the header and the hints
+static void draw_chrome(void) {
+    float const width    = pax_buf_get_width(fb);
+    float const height   = pax_buf_get_height(fb);
+    float const margin   = 10;
+    float const header_h = 44;
+    float const footer_h = 22;
+    float const strip_h  = 34;
+
+    rect_strip = (rect_t){margin, header_h + margin, width - margin * 2, strip_h};
+
+    // The gamepad gets the room, the mouse and the event log share the rest
+    float const body_y  = rect_strip.y + strip_h + margin;
+    float const body_h  = height - body_y - footer_h - margin;
+    float const left_w  = (width - margin * 3) * 0.58f;
+    float const right_x = margin + left_w + margin;
+    float const right_w = width - right_x - margin;
+    float const mouse_h = body_h * 0.44f;
+
+    rect_pad    = (rect_t){margin, body_y, left_w, body_h};
+    rect_mouse  = (rect_t){right_x, body_y, right_w, mouse_h};
+    rect_events = (rect_t){right_x, body_y + mouse_h + margin, right_w, body_h - mouse_h - margin};
+
+    pax_background(fb, COL_BG);
+
+    pax_draw_rect(fb, COL_INK, 0, 0, width, header_h);
+    pax_draw_text(fb, COL_CARD, pax_font_saira_regular, 24, margin + 4, 9, "USB HID host");
+    if (device_name[0] != '\0') {
+        pax_vec2f size = pax_text_size(pax_font_sky_mono, 13, device_name);
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, width - margin - 4 - size.x, 17, device_name);
+    }
+
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, margin + 4, height - footer_h,
+                  "F1 launcher   F2 backlight off   F3 backlight on");
+}
+
+static bool device_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
+    return a->device_connected != b->device_connected || a->vid != b->vid || a->pid != b->pid;
+}
+
+static bool gamepad_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
+    if (a->gamepad_seen != b->gamepad_seen || a->gamepad.numbering != b->gamepad.numbering) {
+        return true;
+    }
+    gamepad_report_t const* x = &a->gamepad;
+    gamepad_report_t const* y = &b->gamepad;
+    return x->buttons.val != y->buttons.val || x->usage_buttons != y->usage_buttons || x->lx != y->lx ||
+           x->ly != y->ly || x->rx != y->rx || x->ry != y->ry || x->lt != y->lt || x->rt != y->rt ||
+           x->dpad_up != y->dpad_up || x->dpad_down != y->dpad_down || x->dpad_left != y->dpad_left ||
+           x->dpad_right != y->dpad_right;
+}
+
+static bool mouse_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
+    return a->mouse_seen != b->mouse_seen || a->mouse.buttons.val != b->mouse.buttons.val || a->mouse_x != b->mouse_x ||
+           a->mouse_y != b->mouse_y || a->mouse_scroll != b->mouse_scroll || a->mouse_tilt != b->mouse_tilt;
+}
+
+static badge_hid_state_t drawn_state;
+static bool              events_dirty = true;
+
+/// Repaint what changed, and only that. Filling a card costs far more than sending the frame, so
+/// leaving the other three alone is the difference between a display that keeps up and one that
+/// does not.
+bool screen_refresh(badge_hid_state_t const* now, bool everything) {
+    badge_hid_state_t const state = *now;
+
+    bool painted = everything;
+    if (everything) {
+        draw_chrome();
+    }
+
+    if (everything || device_changed(&drawn_state, &state)) {
+        draw_device_strip(rect_strip.x, rect_strip.y, rect_strip.w, rect_strip.h, &state);
+        painted = true;
+    }
+    if (everything || gamepad_changed(&drawn_state, &state)) {
+        draw_gamepad(rect_pad.x, rect_pad.y, rect_pad.w, rect_pad.h, &state);
+        painted = true;
+    }
+    if (everything || mouse_changed(&drawn_state, &state)) {
+        draw_mouse(rect_mouse.x, rect_mouse.y, rect_mouse.w, rect_mouse.h, &state);
+        painted = true;
+    }
+    if (everything || events_dirty) {
+        draw_events(rect_events.x, rect_events.y, rect_events.w, rect_events.h);
+        events_dirty = false;
+        painted      = true;
+    }
+
+    drawn_state = state;
+    return painted;
+}
+
+void screen_init(pax_buf_t* buffer, char const* name) {
+    fb = buffer;
+    strlcpy(device_name, name != NULL ? name : "", sizeof(device_name));
+    for (int i = 0; i < SCREEN_EVENT_COUNT; i++) {
+        snprintf(event_line[i], sizeof(event_line[i]), "nothing yet");
+    }
+    event_latest = -1;
+    events_dirty = true;
+}
+
+void screen_set_event(screen_event_t kind, char const* line) {
+    if (kind < 0 || kind >= SCREEN_EVENT_COUNT) {
+        return;
+    }
+    strlcpy(event_line[kind], line, sizeof(event_line[kind]));
+    event_latest = kind;
+    events_dirty = true;
+}

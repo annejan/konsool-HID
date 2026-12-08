@@ -3,6 +3,7 @@ idf_component_register(
 		"badge_hid_host.c"
 		"badge_hid_drivers.c"
 		"main.c"
+		"screen.c"
 	PRIV_REQUIRES
 		esp_lcd
 		fatfs

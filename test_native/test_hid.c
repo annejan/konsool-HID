@@ -5,6 +5,7 @@
 // the right places of gamepad_report_t and mouse_report_t.
 
 #include <assert.h>
+#include <string.h>
 #include <stdio.h>
 #include "badge_hid_drivers.h"
 #include "esp_log.h"
@@ -146,9 +147,11 @@ static void test_stadia(void) {
     hid_gamepad_t pad;
     assert(hid_gamepad_open(&pad, gamepad1_desc, gamepad1_len, UNKNOWN_VID, UNKNOWN_PID));
     assert(NULL == pad.quirk);
+    gamepad_numbering_t const numbering = gamepad_numbering(&pad, UNKNOWN_VID, UNKNOWN_PID);
+    assert(GAMEPAD_NUMBERING_STANDARD == numbering);
 
     // Hat at 6 is left, both sticks centered
-    gamepad_report_t report = parse_gamepad_report(pad1_reports[0], 11, &pad);
+    gamepad_report_t report = parse_gamepad_report(pad1_reports[0], 11, &pad, numbering);
     assert(report.valid);
     assert(3 == report.report_id);
     assert(0 == report.buttons.up);
@@ -160,7 +163,7 @@ static void test_stadia(void) {
 
     // Hat centered, left stick pushed down. A stick counts as a direction too, so this reads as
     // down even though nothing on the d-pad moved.
-    report = parse_gamepad_report(pad1_reports[1], 11, &pad);
+    report = parse_gamepad_report(pad1_reports[1], 11, &pad, numbering);
     assert(1 == report.buttons.down);
     assert(0 == report.buttons.up);
     // Its axes report 1..255 rather than 0..255, so the byte they scale to is a shade lower
@@ -169,14 +172,14 @@ static void test_stadia(void) {
     assert(128 == report.rx && 128 == report.ry);
 
     // Hat out of range, so centered, and the sticks are near enough the middle
-    report = parse_gamepad_report(pad1_reports[2], 11, &pad);
+    report = parse_gamepad_report(pad1_reports[2], 11, &pad, numbering);
     assert(0 == report.buttons.val);
     assert(126 == report.lx && 126 == report.ly);
 
     // Hat up while the stick is pushed down and left: both are reported, the caller decides.
     // The two buttons held are the first two bits of the report, which this pad calls Button 18
     // and Button 17: its Assistant and Capture keys, not its A and B.
-    report = parse_gamepad_report(pad1_reports[3], 11, &pad);
+    report = parse_gamepad_report(pad1_reports[3], 11, &pad, numbering);
     assert(0 == report.buttons.a);
     assert(0 == report.buttons.b);
     assert(0 == report.buttons.x);
@@ -193,7 +196,7 @@ static void test_stadia(void) {
 
     // Every one of its fifteen buttons held, hat centered. It names all fifteen and leaves no
     // gaps, so every button this project knows about comes out set.
-    report = parse_gamepad_report(pad1_reports[4], 11, &pad);
+    report = parse_gamepad_report(pad1_reports[4], 11, &pad, numbering);
     assert(1 == report.buttons.a);
     assert(1 == report.buttons.b);
     assert(1 == report.buttons.x);
@@ -219,6 +222,36 @@ static void test_stadia(void) {
     assert(0 == report.buttons.left);
     assert(0 == report.buttons.right);
 
+    // One button at a time, by the bits SDL's Stadia driver reads in the two button bytes. A stick
+    // press is L3 or R3, never a shoulder, and the shoulders are L1 and R1.
+    static const struct {
+        uint8_t  byte2, byte3;
+        uint32_t expected;
+    } one_button[] = {
+        {0x00, 0x40, 1u << 0},   // A
+        {0x00, 0x20, 1u << 1},   // B
+        {0x00, 0x10, 1u << 2},   // X
+        {0x00, 0x08, 1u << 3},   // Y
+        {0x40, 0x00, 1u << 4},   // Options: select
+        {0x20, 0x00, 1u << 5},   // Menu: start
+        {0x00, 0x04, 1u << 6},   // L1
+        {0x00, 0x02, 1u << 7},   // R1
+        {0x08, 0x00, 1u << 8},   // L2, button 19
+        {0x04, 0x00, 1u << 9},   // R2, button 20
+        {0x00, 0x01, 1u << 10},  // L3
+        {0x80, 0x00, 1u << 11},  // R3
+        {0x10, 0x00, 1u << 12},  // Stadia: home
+        {0x02, 0x00, 1u << 13},  // Assistant: l4
+        {0x01, 0x00, 1u << 14},  // Capture: r4
+    };
+    for (size_t i = 0; i < sizeof(one_button) / sizeof(one_button[0]); i++) {
+        uint8_t const data[11] = {0x03, 0x08, one_button[i].byte2, one_button[i].byte3, 0x80, 0x80, 0x80, 0x80,
+                                  0x00, 0x00, 0x00};
+        report = parse_gamepad_report(data, 11, &pad, numbering);
+        assert(report.valid);
+        assert(one_button[i].expected == report.buttons.val);
+    }
+
     hid_gamepad_close(&pad);
     ESP_LOGI(TAG, "Stadia controller passed");
 }
@@ -227,22 +260,28 @@ static void test_dualshock4_clone(void) {
     hid_gamepad_t pad;
     assert(hid_gamepad_open(&pad, gamepad2_desc, gamepad2_len, UNKNOWN_VID, UNKNOWN_PID));
 
+    // Its IDs are its own, but its descriptor is Sony's, and that is enough to know how it numbers
+    // its buttons
+    gamepad_numbering_t const numbering = gamepad_numbering(&pad, UNKNOWN_VID, UNKNOWN_PID);
+    assert(GAMEPAD_NUMBERING_PLAYSTATION == numbering);
+
     // Sticks centered, hat at 8 meaning centered
-    gamepad_report_t report = parse_gamepad_report(pad2_reports[0], 64, &pad);
+    gamepad_report_t report = parse_gamepad_report(pad2_reports[0], 64, &pad, numbering);
     assert(1 == report.report_id);
     assert(0 == report.buttons.val);
     assert(128 == report.lx && 128 == report.ly);
     assert(128 == report.rx && 128 == report.ry);
+    assert(0 == report.lt && 0 == report.rt);
 
-    // The same, with the first button held
-    report = parse_gamepad_report(pad2_reports[1], 64, &pad);
-    assert(1 == report.buttons.a);
+    // The same, with the first button held: Square, the left one of the four
+    report = parse_gamepad_report(pad2_reports[1], 64, &pad, numbering);
+    assert(1 == report.buttons.x);
+    assert(0 == report.buttons.a);
     assert(0 == report.buttons.b);
-    assert(0 == report.buttons.x);
     assert(0 == report.buttons.y);
 
     // Left stick hard up and to the left, right stick hard the other way
-    report = parse_gamepad_report(pad2_reports[2], 64, &pad);
+    report = parse_gamepad_report(pad2_reports[2], 64, &pad, numbering);
     assert(0 == report.lx);
     assert(15 == report.ly);
     assert(225 == report.rx);
@@ -252,17 +291,104 @@ static void test_dualshock4_clone(void) {
     assert(0 == report.buttons.down);
     assert(0 == report.buttons.right);
 
+    // One button at a time. The face buttons and Share share byte 5 with the hat, the rest follow.
+    static const struct {
+        uint8_t  byte5, byte6, byte7;
+        uint32_t expected;
+    } one_button[] = {
+        {0x18, 0x00, 0x00, 1u << 2},   // Square: x
+        {0x28, 0x00, 0x00, 1u << 0},   // Cross: a
+        {0x48, 0x00, 0x00, 1u << 1},   // Circle: b
+        {0x88, 0x00, 0x00, 1u << 3},   // Triangle: y
+        {0x08, 0x01, 0x00, 1u << 6},   // L1
+        {0x08, 0x02, 0x00, 1u << 7},   // R1
+        {0x08, 0x04, 0x00, 1u << 8},   // L2
+        {0x08, 0x08, 0x00, 1u << 9},   // R2
+        {0x08, 0x10, 0x00, 1u << 4},   // Share: select
+        {0x08, 0x20, 0x00, 1u << 5},   // Options: start
+        {0x08, 0x40, 0x00, 1u << 10},  // L3
+        {0x08, 0x80, 0x00, 1u << 11},  // R3
+        {0x08, 0x00, 0x01, 1u << 12},  // PS: home
+        {0x08, 0x00, 0x02, 1u << 13},  // Touchpad click: l4
+    };
+    for (size_t i = 0; i < sizeof(one_button) / sizeof(one_button[0]); i++) {
+        uint8_t data[64];
+        memcpy(data, pad2_reports[0], sizeof(data));
+        data[5] = one_button[i].byte5;
+        data[6] = one_button[i].byte6;
+        data[7] = one_button[i].byte7;
+        report  = parse_gamepad_report(data, 64, &pad, numbering);
+        assert(one_button[i].expected == report.buttons.val);
+    }
+
+    // Its analog triggers are rx and ry, the pair the right stick did not take
+    uint8_t data[64];
+    memcpy(data, pad2_reports[0], sizeof(data));
+    data[8] = 0xFF;
+    data[9] = 0x80;
+    report  = parse_gamepad_report(data, 64, &pad, numbering);
+    assert(255 == report.lt);
+    assert(128 == report.rt);
+
     hid_gamepad_close(&pad);
+
+    // The real one, with Sony's IDs, numbers them the same way
+    assert(hid_gamepad_open(&pad, gamepad2_desc, gamepad2_len, 0x054C, 0x05C4));
+    assert(GAMEPAD_NUMBERING_PLAYSTATION == gamepad_numbering(&pad, 0x054C, 0x05C4));
+    hid_gamepad_close(&pad);
+
     ESP_LOGI(TAG, "Fake DualShock controller passed");
 }
 
-/// A mouse is not a gamepad, and asking for one back leaves the report empty: no buttons, sticks
-/// centred rather than pushed hard up-left, and marked as not a gamepad report
+static void test_dualshock3(void) {
+    hid_gamepad_t pad;
+    assert(hid_gamepad_open(&pad, gamepad3_desc, gamepad3_len, 0x054C, 0x0268));
+    gamepad_numbering_t const numbering = gamepad_numbering(&pad, 0x054C, 0x0268);
+    assert(GAMEPAD_NUMBERING_DUALSHOCK3 == numbering);
+
+    // Report 1: a byte nobody uses, then the buttons from bit 0 of byte 2, then the sticks
+    static const struct {
+        uint8_t  byte2, byte3, byte4;
+        uint32_t expected;
+    } one_button[] = {
+        {0x01, 0x00, 0x00, 1u << 4},   // Select
+        {0x02, 0x00, 0x00, 1u << 10},  // L3
+        {0x04, 0x00, 0x00, 1u << 11},  // R3
+        {0x08, 0x00, 0x00, 1u << 5},   // Start
+        {0x00, 0x01, 0x00, 1u << 8},   // L2
+        {0x00, 0x02, 0x00, 1u << 9},   // R2
+        {0x00, 0x04, 0x00, 1u << 6},   // L1
+        {0x00, 0x08, 0x00, 1u << 7},   // R1
+        {0x00, 0x10, 0x00, 1u << 3},   // Triangle: y
+        {0x00, 0x20, 0x00, 1u << 1},   // Circle: b
+        {0x00, 0x40, 0x00, 1u << 0},   // Cross: a
+        {0x00, 0x80, 0x00, 1u << 2},   // Square: x
+        {0x00, 0x00, 0x01, 1u << 12},  // PS: home
+    };
+    for (size_t i = 0; i < sizeof(one_button) / sizeof(one_button[0]); i++) {
+        uint8_t data[49] = {0x01, 0x00, one_button[i].byte2, one_button[i].byte3, one_button[i].byte4, 0x00,
+                            0x80, 0x80, 0x80, 0x80};
+        gamepad_report_t report = parse_gamepad_report(data, sizeof(data), &pad, numbering);
+        assert(report.valid);
+        assert(one_button[i].expected == (report.buttons.val & 0x7FFF));
+    }
+
+    // Its d-pad is buttons 5 to 8, which become directions rather than names
+    uint8_t          data[49] = {0x01, 0x00, 0x10, 0x00, 0x00, 0x00, 0x80, 0x80, 0x80, 0x80};
+    gamepad_report_t report   = parse_gamepad_report(data, sizeof(data), &pad, numbering);
+    assert(1 == report.dpad_up);
+    assert(0 == (report.buttons.val & 0x7FFF));
+
+    hid_gamepad_close(&pad);
+    ESP_LOGI(TAG, "DualShock 3 passed");
+}
+
 static void test_a_mouse_is_not_a_gamepad(void) {
     hid_gamepad_t pad;
     assert(!hid_gamepad_open(&pad, mouse1_desc, mouse1_len, UNKNOWN_VID, UNKNOWN_PID));
+    gamepad_numbering_t const numbering = GAMEPAD_NUMBERING_STANDARD;
 
-    gamepad_report_t report = parse_gamepad_report(mouse1_reports[1], 8, &pad);
+    gamepad_report_t report = parse_gamepad_report(mouse1_reports[1], 8, &pad, numbering);
     assert(!report.valid);
     assert(0 == report.buttons.val);
     assert(128 == report.lx && 128 == report.ly);
@@ -299,6 +425,7 @@ int main(void) {
     test_fujitsu_m520();
     test_stadia();
     test_dualshock4_clone();
+    test_dualshock3();
     test_a_mouse_is_not_a_gamepad();
     test_registered_driver();
 

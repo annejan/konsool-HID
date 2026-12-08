@@ -55,6 +55,18 @@ Point it at a checkout of your own to test against unreleased component changes:
 make -C test_native HID_HOST=/path/to/esp32-component-hid-host
 ```
 
+## Screenshots without a badge
+
+`main/screen.c` draws the screen into a pax buffer and does not touch the badge. You can render it
+on a PC for a few example states, to look at a change before you flash it:
+
+```
+make -C tools/screenshot
+```
+
+This writes `idle.png`, `gamepad.png`, `dualshock.png` and `mouse.png` in `tools/screenshot`. The
+tool uses pax-gfx from `managed_components`, so build the app once first.
+
 ## License
 
 This project is based on the Tanmatsu PAX template and is released under the [MIT License](https://opensource.org/license/mit).  
