@@ -18,11 +18,13 @@ static char const TAG[] = "BADGE_HID_DRIVER";
 
 /// @brief Which button the descriptor's numbering means
 ///
-/// HID numbers the buttons of a gamepad but never says what they are called, so this is read off
-/// real hardware rather than out of a specification. It follows a Stadia controller, which names
-/// all twenty of the numbers it uses and leaves no gaps. A pad that disagrees will land its
-/// buttons in the wrong names; that is device knowledge, and the honest place for it is a quirk
-/// keyed on vendor and product ID.
+/// HID numbers the buttons of a gamepad but never says what they are called. Most pads follow the
+/// numbering Linux and Android give them: 1 A, 2 B, 4 X, 5 Y, 7 and 8 the shoulders, 9 and 10 the
+/// triggers, 11 select, 12 start, 13 home, 14 and 15 the stick presses. A Stadia controller does,
+/// and SDL's Stadia driver (src/joystick/hidapi/SDL_hidapi_stadia.c) names the same bits the same
+/// way. The Stadia has no 9 and 10: its triggers press 19 and 20, and 17 and 18 are its Assistant
+/// and Capture buttons. A pad that disagrees will land its buttons in the wrong names; that is
+/// device knowledge, and the honest place for it is a quirk keyed on vendor and product ID.
 static const struct {
     uint8_t  usage;
     uint32_t bit;
@@ -33,15 +35,17 @@ static const struct {
     {5, 1u << 3},    // y
     {11, 1u << 4},   // select
     {12, 1u << 5},   // start
-    {14, 1u << 6},   // l1
-    {15, 1u << 7},   // r1
-    {7, 1u << 8},    // l2
-    {8, 1u << 9},    // r2
-    {20, 1u << 10},  // l3
-    {19, 1u << 11},  // r3
+    {7, 1u << 6},    // l1
+    {8, 1u << 7},    // r1
+    {9, 1u << 8},    // l2
+    {10, 1u << 9},   // r2
+    {19, 1u << 8},   // l2, on a Stadia
+    {20, 1u << 9},   // r2, on a Stadia
+    {14, 1u << 10},  // l3
+    {15, 1u << 11},  // r3
     {13, 1u << 12},  // home
-    {17, 1u << 13},  // l4
-    {18, 1u << 14},  // r4
+    {17, 1u << 13},  // l4: Assistant on a Stadia
+    {18, 1u << 14},  // r4: Capture on a Stadia
 };
 
 /// Mouse buttons that fit in mouse_report_t

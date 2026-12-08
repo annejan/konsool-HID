@@ -219,6 +219,36 @@ static void test_stadia(void) {
     assert(0 == report.buttons.left);
     assert(0 == report.buttons.right);
 
+    // One button at a time, by the bits SDL's Stadia driver reads in the two button bytes. A stick
+    // press is L3 or R3, never a shoulder, and the shoulders are L1 and R1.
+    static const struct {
+        uint8_t  byte2, byte3;
+        uint32_t expected;
+    } one_button[] = {
+        {0x00, 0x40, 1u << 0},   // A
+        {0x00, 0x20, 1u << 1},   // B
+        {0x00, 0x10, 1u << 2},   // X
+        {0x00, 0x08, 1u << 3},   // Y
+        {0x40, 0x00, 1u << 4},   // Options: select
+        {0x20, 0x00, 1u << 5},   // Menu: start
+        {0x00, 0x04, 1u << 6},   // L1
+        {0x00, 0x02, 1u << 7},   // R1
+        {0x08, 0x00, 1u << 8},   // L2, button 19
+        {0x04, 0x00, 1u << 9},   // R2, button 20
+        {0x00, 0x01, 1u << 10},  // L3
+        {0x80, 0x00, 1u << 11},  // R3
+        {0x10, 0x00, 1u << 12},  // Stadia: home
+        {0x02, 0x00, 1u << 13},  // Assistant: l4
+        {0x01, 0x00, 1u << 14},  // Capture: r4
+    };
+    for (size_t i = 0; i < sizeof(one_button) / sizeof(one_button[0]); i++) {
+        uint8_t const data[11] = {0x03, 0x08, one_button[i].byte2, one_button[i].byte3, 0x80, 0x80, 0x80, 0x80,
+                                  0x00, 0x00, 0x00};
+        report = parse_gamepad_report(data, 11, &pad);
+        assert(report.valid);
+        assert(one_button[i].expected == report.buttons.val);
+    }
+
     hid_gamepad_close(&pad);
     ESP_LOGI(TAG, "Stadia controller passed");
 }
