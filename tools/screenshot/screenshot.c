@@ -86,6 +86,22 @@ int main(void) {
     screen_refresh(&s, true);
     save(&buf, "gamepad");
 
+    // A DualShock 4 clone: Cross and L1 down, the right trigger half in
+    screen_init(&buf, "Tanmatsu");
+    s = nothing();
+    connected(&s, "NONE", "Sony", "Wireless Controller", 0x054C, 0x05C4);
+    s.gamepad_seen              = true;
+    s.gamepad.valid             = true;
+    s.gamepad.numbering         = GAMEPAD_NUMBERING_PLAYSTATION;
+    s.gamepad.rt                = 128;
+    s.gamepad.buttons.a         = 1;
+    s.gamepad.buttons.l1        = 1;
+    s.gamepad.buttons.l4        = 1;
+    s.gamepad.dpad_up           = 1;
+    s.gamepad.usage_buttons     = 1u << 1 | 1u << 4 | 1u << 13;
+    screen_refresh(&s, true);
+    save(&buf, "dualshock");
+
     // A mouse that has been moved about, with the left button down, and a keyboard event
     screen_init(&buf, "Tanmatsu");
     s = nothing();

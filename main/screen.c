@@ -89,7 +89,44 @@ static button_names_t button_names(badge_hid_state_t const* state) {
     if (state->vid == 0x18D1 && state->pid == 0x9400) {
         return (button_names_t){"options", "menu", "assist", "capture"};
     }
-    return (button_names_t){"select", "start", "L4", "R4"};
+    switch (state->gamepad.numbering) {
+        case GAMEPAD_NUMBERING_PLAYSTATION:
+            return (button_names_t){"share", "options", "pad", "mute"};
+        case GAMEPAD_NUMBERING_DUALSHOCK3:
+            return (button_names_t){"select", "start", "L4", "R4"};
+        case GAMEPAD_NUMBERING_STANDARD:
+        default:
+            return (button_names_t){"select", "start", "L4", "R4"};
+    }
+}
+
+typedef enum {
+    SYMBOL_TRIANGLE,
+    SYMBOL_CIRCLE,
+    SYMBOL_CROSS,
+    SYMBOL_SQUARE,
+} symbol_t;
+
+/// A PlayStation face button, with its shape drawn on it rather than a letter
+static void key_symbol(float cx, float cy, float r, bool down, symbol_t symbol) {
+    key_circle(cx, cy, r, down, NULL);
+    pax_col_t const ink  = down ? COL_CARD : COL_INK;
+    float const     size = r * 0.45f;
+    switch (symbol) {
+        case SYMBOL_TRIANGLE:
+            pax_outline_tri(fb, ink, cx, cy - size, cx - size, cy + size * 0.75f, cx + size, cy + size * 0.75f);
+            break;
+        case SYMBOL_CIRCLE:
+            pax_outline_circle(fb, ink, cx, cy, size);
+            break;
+        case SYMBOL_CROSS:
+            pax_draw_line(fb, ink, cx - size, cy - size, cx + size, cy + size);
+            pax_draw_line(fb, ink, cx - size, cy + size, cx + size, cy - size);
+            break;
+        case SYMBOL_SQUARE:
+            pax_outline_rect(fb, ink, cx - size * 0.85f, cy - size * 0.85f, size * 1.7f, size * 1.7f);
+            break;
+    }
 }
 
 /// A shoulder button with its trigger above it: the trigger fills as it is pulled in, and its
@@ -164,10 +201,17 @@ static void draw_gamepad(float x, float y, float w, float h, badge_hid_state_t c
     float const face_cx = x + w * 0.79f;
     float const face_cy = dpad_cy;
     float const spread  = 27;
-    key_circle(face_cx, face_cy - spread, 14, g->buttons.y, "Y");
-    key_circle(face_cx - spread, face_cy, 14, g->buttons.x, "X");
-    key_circle(face_cx + spread, face_cy, 14, g->buttons.b, "B");
-    key_circle(face_cx, face_cy + spread, 14, g->buttons.a, "A");
+    if (g->numbering == GAMEPAD_NUMBERING_STANDARD) {
+        key_circle(face_cx, face_cy - spread, 14, g->buttons.y, "Y");
+        key_circle(face_cx - spread, face_cy, 14, g->buttons.x, "X");
+        key_circle(face_cx + spread, face_cy, 14, g->buttons.b, "B");
+        key_circle(face_cx, face_cy + spread, 14, g->buttons.a, "A");
+    } else {
+        key_symbol(face_cx, face_cy - spread, 14, g->buttons.y, SYMBOL_TRIANGLE);
+        key_symbol(face_cx - spread, face_cy, 14, g->buttons.x, SYMBOL_SQUARE);
+        key_symbol(face_cx + spread, face_cy, 14, g->buttons.b, SYMBOL_CIRCLE);
+        key_symbol(face_cx, face_cy + spread, 14, g->buttons.a, SYMBOL_CROSS);
+    }
 
     // The middle: select, home and start in a row, and the pad's extra two under them
     float const mid_y = body_y + 30;
@@ -354,7 +398,7 @@ static bool device_changed(badge_hid_state_t const* a, badge_hid_state_t const* 
 }
 
 static bool gamepad_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
-    if (a->gamepad_seen != b->gamepad_seen) {
+    if (a->gamepad_seen != b->gamepad_seen || a->gamepad.numbering != b->gamepad.numbering) {
         return true;
     }
     gamepad_report_t const* x = &a->gamepad;
