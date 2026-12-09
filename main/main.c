@@ -294,6 +294,11 @@ void app_main(void) {
 
     ESP_ERROR_CHECK(badge_hid_init(input_event_queue));
 
+    // A Bluetooth device connected before: start the radio now, so it reconnects by itself
+    if (ble_autostart_wanted()) {
+        ble_start();
+    }
+
     ESP_LOGI(TAG, "Waiting for USB HID input on %s", device_name[0] != '\0' ? device_name : "this device");
 
     while (1) {
@@ -360,6 +365,8 @@ void app_main(void) {
                             refresh(true);
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_ESC) {
                             ble_cancel();
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F5) {
+                            ble_forget();
                         }
                     }
 

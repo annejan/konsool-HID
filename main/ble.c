@@ -22,6 +22,7 @@
 #include "esp_hosted_misc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
@@ -56,6 +57,62 @@ static volatile int target_conn = -1;
 
 // Not in a header of NimBLE: the example that uses it declares it the same way
 void ble_store_config_init(void);
+
+// Reconnecting by itself: the devices NimBLE has a bond with, as their identity addresses.
+// Read on the host task only.
+#define MAX_BONDS 8
+static ble_addr_t bonded[MAX_BONDS];
+static int        bonded_count = 0;
+
+// False after Esc: a pad that was hung up on would otherwise be back a moment later
+static volatile bool auto_connect = true;
+
+// The last automatic attempt, so a pad that keeps refusing is not tried with every advertisement
+static ble_addr_t last_auto_addr;
+static uint32_t   last_auto_ms = 0;
+#define AUTO_RETRY_MS 10000
+
+// NVS: whether to start Bluetooth with the app, set once a device connected
+static char const NVS_NAMESPACE[] = "usb-hid-host";
+static char const NVS_AUTOSTART[] = "ble_autostart";
+
+static void set_autostart(bool on) {
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs) != ESP_OK) {
+        return;
+    }
+    nvs_set_u8(nvs, NVS_AUTOSTART, on ? 1 : 0);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+bool ble_autostart_wanted(void) {
+    nvs_handle_t nvs;
+    uint8_t      on = 0;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        nvs_get_u8(nvs, NVS_AUTOSTART, &on);
+        nvs_close(nvs);
+    }
+    return on != 0;
+}
+
+/// Read the bonds again. On the host task, or before it runs.
+static void load_bonds(void) {
+    int count = 0;
+    if (ble_store_util_bonded_peers(bonded, &count, MAX_BONDS) != 0) {
+        count = 0;
+    }
+    bonded_count = count;
+}
+
+static bool is_bonded(ble_addr_t const* addr) {
+    for (int i = 0; i < bonded_count; i++) {
+        if (ble_addr_cmp(&bonded[i], addr) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /// Free heap, to the log on the card: what Bluetooth costs at run time
 static void log_heap(char const* when) {
@@ -119,6 +176,8 @@ static int compare_devices(void const* a, void const* b) {
 }
 
 /// Note one advertisement or scan response. Called from the NimBLE host task.
+void ble_connect(ble_device_t const* device);
+
 static void heard(struct ble_gap_disc_desc const* disc) {
     struct ble_hs_adv_fields fields;
     bool const parsed = ble_hs_adv_parse_fields(&fields, disc->data, disc->length_data) == 0;
@@ -166,9 +225,23 @@ static void heard(struct ble_gap_disc_desc const* disc) {
         }
     }
 
+    ble_device_t const heard_device = *device;
+
     qsort(state.devices, state.count, sizeof(state.devices[0]), compare_devices);
     state.generation++;
     taskEXIT_CRITICAL(&lock);
+
+    // A device we have a bond with is back: connect, without waiting for a key
+    if (auto_connect && !busy && is_bonded(&disc->addr)) {
+        uint32_t const now = now_ms();
+        bool const     same = ble_addr_cmp(&last_auto_addr, &disc->addr) == 0;
+        if (!same || now - last_auto_ms > AUTO_RETRY_MS) {
+            last_auto_addr = disc->addr;
+            last_auto_ms   = now;
+            ESP_LOGI(TAG, "%s has a bond, connecting by itself", heard_device.name);
+            ble_connect(&heard_device);
+        }
+    }
 }
 
 static void scan(void);
@@ -267,6 +340,7 @@ static void connect_task(void* arg) {
 }
 
 void ble_cancel(void) {
+    auto_connect = false;  // Until the next connect by hand
     if (!busy) {
         return;
     }
@@ -277,6 +351,17 @@ void ble_cancel(void) {
     } else {
         ble_gap_conn_cancel();  // Not connected yet: the open fails and goes back to scanning
     }
+}
+
+void ble_forget(void) {
+    set_autostart(false);
+    ble_cancel();
+    ble_store_clear();
+    bonded_count = 0;
+    taskENTER_CRITICAL(&lock);
+    strlcpy(state.error, "pairings forgotten", sizeof(state.error));
+    state.generation++;
+    taskEXIT_CRITICAL(&lock);
 }
 
 void ble_connect(ble_device_t const* device) {
@@ -321,6 +406,10 @@ static void hidh_event(void* arg, esp_event_base_t base, int32_t id, void* data)
             badge_hid_bt_connected(maps[0].data, maps[0].len, esp_hidh_dev_vendor_id_get(dev),
                                    esp_hidh_dev_product_id_get(dev), name != NULL ? name : target.name);
             ESP_LOGI(TAG, "Report map read, connected");
+            // From now on: start Bluetooth with the app, and connect to this one by itself
+            auto_connect = true;
+            set_autostart(true);
+            load_bonds();
             log_heap("with a device connected");
             taskENTER_CRITICAL(&lock);
             state.status = BLE_STATUS_CONNECTED;
@@ -374,6 +463,8 @@ static void on_sync(void) {
         fail("no address type", rc);
         return;
     }
+    load_bonds();
+    ESP_LOGI(TAG, "%d bonded devices", bonded_count);
     scan();
 }
 

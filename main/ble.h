@@ -69,7 +69,15 @@ void ble_start(void);
 void ble_connect(ble_device_t const* device);
 
 /// @brief Give up connecting, or hang up the device that is connected, and scan again
+///
+/// Also stops connecting by itself to bonded devices, until the next connect by hand.
 void ble_cancel(void);
+
+/// @brief Forget every bond, and stop starting Bluetooth with the app
+void ble_forget(void);
+
+/// @brief Whether Bluetooth should start with the app: a device connected before. Reads NVS.
+bool ble_autostart_wanted(void);
 
 
 /// Copy the current state out

@@ -43,14 +43,17 @@ host. The C6 supports only Bluetooth LE, so pads that need Bluetooth Classic (Du
 DualSense, Switch Pro) cannot connect.
 
 Press F4 to open the Bluetooth page. Up and down select a device, Enter connects to it, and Esc
-gives up or hangs up. The app pairs, reads the HID report map and sends each report to the same
+gives up or hangs up. F5 forgets every pairing.
+
+After the first connect, the app starts Bluetooth by itself at every start, and it connects to a
+paired device as soon as it hears it: wake the pad and it comes back. After Esc it waits for the
+next connect by hand. After F5, Bluetooth stays off until F4 again. The app pairs, reads the HID report map and sends each report to the same
 parser as a USB device. Bonds stay in NVS. Tested with a Stadia pad in Bluetooth mode: all buttons
 and both sticks work.
 
 Limits:
 
 - Only gamepads. A Bluetooth keyboard or mouse goes to the gamepad parser.
-- No automatic reconnect: select the pad and press Enter after each start.
 - Pairing uses LE Secure Connections, with NimBLE's crypto on mbedTLS. With the default,
   TinyCrypt, the Stadia refused the pairing (DHKey Check Failed).
 - ESP-IDF 6.0.2's `esp_hid` cannot connect a BLE device over NimBLE. `components/esp_hid` is a
@@ -58,8 +61,8 @@ Limits:
 
 ### What Bluetooth costs
 
-The radio stays off until the Bluetooth page is first opened. Until then, Bluetooth costs only
-flash and static RAM. Compared with `main` before Bluetooth (05bec01):
+The radio stays off until the Bluetooth page is first opened, or, once a device was connected,
+until the app starts. While it is off, Bluetooth costs only flash and static RAM. Compared with `main` before Bluetooth (05bec01):
 
 | | Without Bluetooth | With Bluetooth | Difference |
 |---|---|---|---|

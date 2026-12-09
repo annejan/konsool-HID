@@ -397,7 +397,7 @@ static void draw_chrome(char const* hints) {
 }
 
 static char const HINTS_HID[] = "F1 launcher   F2 backlight off   F3 backlight on   F4 bluetooth";
-static char const HINTS_BLE[] = "F1 launcher   F2/F3 backlight   F4 back   up/down pick   enter connect";
+static char const HINTS_BLE[] = "F1 launcher   F4 back   F5 forget pairings   arrows pick   enter connect";
 
 static bool device_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
     return a->device_connected != b->device_connected || a->vid != b->vid || a->pid != b->pid;
