@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "screen.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 #include "pax_fonts.h"
@@ -355,10 +356,10 @@ typedef struct {
     float x, y, w, h;
 } rect_t;
 
-static rect_t rect_strip, rect_pad, rect_mouse, rect_events;
+static rect_t rect_strip, rect_pad, rect_mouse, rect_events, rect_page;
 
 /// Everything the panel shows that never changes: the paper, the header and the hints
-static void draw_chrome(void) {
+static void draw_chrome(char const* hints) {
     float const width    = pax_buf_get_width(fb);
     float const height   = pax_buf_get_height(fb);
     float const margin   = 10;
@@ -380,6 +381,9 @@ static void draw_chrome(void) {
     rect_mouse  = (rect_t){right_x, body_y, right_w, mouse_h};
     rect_events = (rect_t){right_x, body_y + mouse_h + margin, right_w, body_h - mouse_h - margin};
 
+    // A page of its own gets everything between the header and the hints
+    rect_page = (rect_t){margin, rect_strip.y, width - margin * 2, height - rect_strip.y - footer_h - margin};
+
     pax_background(fb, COL_BG);
 
     pax_draw_rect(fb, COL_INK, 0, 0, width, header_h);
@@ -389,9 +393,11 @@ static void draw_chrome(void) {
         pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, width - margin - 4 - size.x, 17, device_name);
     }
 
-    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, margin + 4, height - footer_h,
-                  "F1 launcher   F2 backlight off   F3 backlight on");
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, margin + 4, height - footer_h, hints);
 }
+
+static char const HINTS_HID[] = "F1 launcher   F2 backlight off   F3 backlight on   F4 bluetooth";
+static char const HINTS_BLE[] = "F1 launcher   F2 backlight off   F3 backlight on   F4 back";
 
 static bool device_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
     return a->device_connected != b->device_connected || a->vid != b->vid || a->pid != b->pid;
@@ -425,7 +431,7 @@ bool screen_refresh(badge_hid_state_t const* now, bool everything) {
 
     bool painted = everything;
     if (everything) {
-        draw_chrome();
+        draw_chrome(HINTS_HID);
     }
 
     if (everything || device_changed(&drawn_state, &state)) {
@@ -468,3 +474,103 @@ void screen_set_event(screen_event_t kind, char const* line) {
     event_latest = kind;
     events_dirty = true;
 }
+
+// ---------------------------------------------------------------------------
+// Bluetooth page
+// ---------------------------------------------------------------------------
+
+static char const* ble_status_text(ble_snapshot_t const* ble) {
+    switch (ble->status) {
+        case BLE_STATUS_OFF:
+            return "off";
+        case BLE_STATUS_STARTING:
+            return "starting the radio...";
+        case BLE_STATUS_SCANNING:
+            return "scanning";
+        case BLE_STATUS_FAILED:
+        default:
+            return "failed";
+    }
+}
+
+static char const* ble_kind_text(ble_kind_t kind) {
+    switch (kind) {
+        case BLE_KIND_KEYBOARD:
+            return "keyboard";
+        case BLE_KIND_MOUSE:
+            return "mouse";
+        case BLE_KIND_GAMEPAD:
+            return "gamepad";
+        case BLE_KIND_HID:
+            return "HID";
+        case BLE_KIND_OTHER:
+        default:
+            return "";
+    }
+}
+
+static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* ble) {
+    char title[96];
+    snprintf(title, sizeof(title), "Bluetooth LE - %s", ble_status_text(ble));
+    float const top = card(x, y, w, h, title);
+
+    char text[96];
+    if (ble->status == BLE_STATUS_FAILED) {
+        pax_draw_text(fb, COL_ACCENT, pax_font_saira_regular, 16, x + 14, top + 4, ble->error);
+        return;
+    }
+    if (ble->status == BLE_STATUS_SCANNING) {
+        snprintf(text, sizeof(text), "%u devices, %" PRIu32 " advertisements heard", ble->count, ble->adverts);
+        pax_vec2f size = pax_text_size(pax_font_sky_mono, 13, text);
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + w - 14 - size.x, y + 10, text);
+    }
+
+    float const row_h = 22;
+    int const   rows  = (int)((y + h - top - 8) / row_h);
+    for (int i = 0; i < ble->count && i < rows; i++) {
+        ble_device_t const* d     = &ble->devices[i];
+        float const         row_y = top + i * row_h;
+        bool const          hid   = d->kind != BLE_KIND_OTHER;
+
+        if (hid) {
+            pax_draw_round_rect(fb, COL_BG, x + 8, row_y - 1, w - 16, row_h - 2, 5);
+            pax_draw_round_rect(fb, COL_ACCENT, x + 8, row_y - 1, 3, row_h - 2, 2);
+        }
+
+        // The address the way it is usually written: most significant byte first
+        snprintf(text, sizeof(text), "%02X:%02X:%02X:%02X:%02X:%02X", d->addr[5], d->addr[4], d->addr[3], d->addr[2],
+                 d->addr[1], d->addr[0]);
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + 18, row_y + 2, text);
+
+        pax_draw_text(fb, d->name[0] != '\0' ? COL_INK : COL_SOFT, pax_font_saira_regular, 15, x + 210, row_y,
+                      d->name[0] != '\0' ? d->name : "(no name)");
+
+        if (hid) {
+            pax_draw_text(fb, COL_ACCENT, pax_font_sky_mono, 13, x + w - 210, row_y + 2, ble_kind_text(d->kind));
+        }
+
+        // Signal strength: -100 dBm is nothing, -40 dBm is right next to it
+        float const bar_x = x + w - 120;
+        float const bar_w = 60;
+        float       level = ((float)d->rssi + 100.0f) / 60.0f;
+        level             = level < 0 ? 0 : (level > 1 ? 1 : level);
+        pax_draw_round_rect(fb, COL_LINE, bar_x, row_y + 6, bar_w, 8, 4);
+        pax_draw_round_rect(fb, hid ? COL_ACCENT : COL_SOFT, bar_x, row_y + 6, bar_w * level, 8, 4);
+        snprintf(text, sizeof(text), "%d", d->rssi);
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, bar_x + bar_w + 8, row_y + 2, text);
+    }
+}
+
+bool screen_refresh_ble(ble_snapshot_t const* ble, bool everything) {
+    static uint32_t drawn_generation = 0;
+    if (!everything && ble->generation == drawn_generation) {
+        return false;
+    }
+    if (everything) {
+        draw_chrome(HINTS_BLE);
+    }
+    draw_ble(rect_page.x, rect_page.y, rect_page.w, rect_page.h, ble);
+    drawn_generation = ble->generation;
+    return true;
+}
+

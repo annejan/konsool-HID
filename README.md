@@ -64,8 +64,8 @@ on a PC for a few example states, to look at a change before you flash it:
 make -C tools/screenshot
 ```
 
-This writes `idle.png`, `gamepad.png`, `dualshock.png` and `mouse.png` in `tools/screenshot`. The
-tool uses pax-gfx from `managed_components`, so build the app once first.
+This writes `idle.png`, `gamepad.png`, `dualshock.png`, `mouse.png` and `bluetooth.png` in
+`tools/screenshot`. The tool uses pax-gfx from `managed_components`, so build the app once first.
 
 ## License
 

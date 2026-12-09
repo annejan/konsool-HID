@@ -1,6 +1,8 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include "badge_hid_host.h"
+#include "ble.h"
+#include "esp_timer.h"
 #include "screen.h"
 #include "bsp/device.h"
 #include "bsp/display.h"
@@ -117,9 +119,27 @@ static char const* navigation_key_name(bsp_input_navigation_key_t key) {
     }
 }
 
+static bool showing_ble = false;
 
 /// Repaint what changed, and send the frame only if something did
 static void refresh(bool everything) {
+    if (showing_ble) {
+        // A scan changes something with every advertisement it hears, many times a second. A
+        // list nobody can read that fast only needs redrawing a few times a second.
+        static int64_t        last_drawn = 0;
+        static ble_snapshot_t ble;  // Too big for the main task's stack
+        int64_t const         now = esp_timer_get_time();
+        if (!everything && now - last_drawn < 250 * 1000) {
+            return;
+        }
+        ble_get_snapshot(&ble);
+        if (screen_refresh_ble(&ble, everything)) {
+            blit();
+            last_drawn = now;
+        }
+        return;
+    }
+
     badge_hid_state_t state;
     badge_hid_get_state(&state);
     if (screen_refresh(&state, everything)) {
@@ -254,6 +274,14 @@ void app_main(void) {
                     if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F3) {
                         bsp_display_set_backlight_brightness(100);
                         bsp_input_set_backlight_brightness(100);
+                    }
+                    if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F4 && event.args_navigation.state) {
+                        // The radio stays off until the Bluetooth page is first opened
+                        showing_ble = !showing_ble;
+                        if (showing_ble) {
+                            ble_start();
+                        }
+                        refresh(true);
                     }
 
                     snprintf(line, sizeof(line),
