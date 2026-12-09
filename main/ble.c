@@ -50,6 +50,9 @@ static volatile bool busy = false;
 // The device to connect to, handed from ble_connect() to the task that connects
 static ble_device_t target;
 
+// The link to it, once there is one, so ble_cancel() can hang up. -1 when there is none.
+static volatile int target_conn = -1;
+
 // Not in a header of NimBLE: the example that uses it declares it the same way
 void ble_store_config_init(void);
 
@@ -205,17 +208,66 @@ static void connection_over(char const* error) {
     scan();
 }
 
+/// Watches every GAP event, also those of the connection esp_hidh opened. esp_hidh does not
+/// notice when pairing fails or the device hangs up while it reads the services: it waits for
+/// ever. This at least puts on the page what happened.
+static int gap_watch(struct ble_gap_event* event, void* arg) {
+    char text[48] = "";
+    if (event->type == BLE_GAP_EVENT_CONNECT && event->connect.status == 0 && busy) {
+        target_conn = event->connect.conn_handle;
+    } else if (event->type == BLE_GAP_EVENT_ENC_CHANGE && event->enc_change.status != 0) {
+        snprintf(text, sizeof(text), "pairing failed (0x%x)", event->enc_change.status);
+    } else if (event->type == BLE_GAP_EVENT_DISCONNECT) {
+        if (event->disconnect.conn.conn_handle == target_conn) {
+            target_conn = -1;
+        }
+        snprintf(text, sizeof(text), "hung up (0x%x)", event->disconnect.reason);
+    }
+    if (text[0] == '\0') {
+        return 0;
+    }
+    ESP_LOGW(TAG, "%s", text);
+    taskENTER_CRITICAL(&lock);
+    if (state.status == BLE_STATUS_CONNECTING) {
+        strlcpy(state.error, text, sizeof(state.error));
+        state.generation++;
+    }
+    taskEXIT_CRITICAL(&lock);
+    return 0;
+}
+
+static struct ble_gap_event_listener gap_listener;
+
 static void connect_task(void* arg) {
     // The controller cannot scan and connect at once
     ble_gap_disc_cancel();
 
     // Blocks until connected, paired and the HID service is read, or until it fails
+    ESP_LOGI(TAG, "Connecting to %s, address type %u", target.name, target.addr_type);
     esp_hidh_dev_t* dev = esp_hidh_dev_open(target.addr, ESP_HID_TRANSPORT_BLE, target.addr_type);
     if (dev == NULL) {
         ESP_LOGW(TAG, "Could not connect to %s", target.name);
-        connection_over("could not connect");
+        char error[sizeof(state.error)];
+        taskENTER_CRITICAL(&lock);
+        strlcpy(error, state.error[0] != '\0' ? state.error : "could not connect", sizeof(error));
+        taskEXIT_CRITICAL(&lock);
+        target_conn = -1;
+        connection_over(error);
     }
     vTaskDelete(NULL);
+}
+
+void ble_cancel(void) {
+    if (!busy) {
+        return;
+    }
+    int const conn = target_conn;
+    if (conn >= 0) {
+        // The open or the HID close event takes it from here, back to scanning
+        ble_gap_terminate((uint16_t)conn, BLE_ERR_REM_USER_CONN_TERM);
+    } else {
+        ble_gap_conn_cancel();  // Not connected yet: the open fails and goes back to scanning
+    }
 }
 
 void ble_connect(ble_device_t const* device) {
@@ -254,10 +306,12 @@ static void hidh_event(void* arg, esp_event_base_t base, int32_t id, void* data)
                 esp_hidh_dev_close(dev);  // The close event goes back to scanning
                 break;
             }
+            ESP_LOGI(TAG, "Open: %u report maps, the first %u bytes", (unsigned)num_maps, maps[0].len);
             char const* name = esp_hidh_dev_name_get(dev);
             // A device with more than one report map is rare: the first is the one with the input
             badge_hid_bt_connected(maps[0].data, maps[0].len, esp_hidh_dev_vendor_id_get(dev),
                                    esp_hidh_dev_product_id_get(dev), name != NULL ? name : target.name);
+            ESP_LOGI(TAG, "Report map read, connected");
             taskENTER_CRITICAL(&lock);
             state.status = BLE_STATUS_CONNECTED;
             if (name != NULL && name[0] != '\0') {
@@ -290,6 +344,7 @@ static void hidh_event(void* arg, esp_event_base_t base, int32_t id, void* data)
             char reason[48];
             snprintf(reason, sizeof(reason), "disconnected (%d)", param->close.reason);
             badge_hid_bt_disconnected();
+            target_conn = -1;
             connection_over(reason);
             break;
         }
@@ -382,6 +437,12 @@ static void start_task(void* arg) {
     }
     ble_store_config_init();  // Bonds, kept in NVS
 
+    // Secure Connections pairing with a Stadia pad failed: the pad answered DHKey Check Failed
+    // (0x50B). Legacy pairing tells apart whether the key computation or the addresses are wrong.
+    ble_hs_cfg.sm_sc = 0;
+
+    ble_gap_event_listener_register(&gap_listener, gap_watch, NULL);
+
     nimble_port_freertos_init(host_task);
 
     vTaskDelete(NULL);
@@ -392,6 +453,9 @@ void ble_start(void) {
         return;
     }
     started = true;
+    // Every step of connecting, for the end of the log the page shows while it connects
+    esp_log_level_set("NIMBLE_HIDH", ESP_LOG_DEBUG);
+    esp_log_level_set("ESP_HIDH", ESP_LOG_DEBUG);
     set_status(BLE_STATUS_STARTING, NULL);
     if (xTaskCreate(start_task, "ble_start", 4096, NULL, 5, NULL) != pdPASS) {
         fail("no memory for a task", 0);

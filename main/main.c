@@ -1,14 +1,17 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include "badge_hid_host.h"
 #include "ble.h"
+#include "logtail.h"
 #include "esp_timer.h"
 #include "screen.h"
 #include "bsp/device.h"
 #include "bsp/display.h"
 #include "bsp/input.h"
 #include "bsp/power.h"
+#include "bsp/storage.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -125,6 +128,7 @@ static bool showing_ble = false;
 // The Bluetooth page: what it showed last, and the device picked on it. The pick is kept by
 // address, because the list sorts itself again with every advertisement.
 static ble_snapshot_t ble;  // Too big for the main task's stack
+static logtail_t      log_tail;
 static ble_status_t   ble_status_seen = BLE_STATUS_OFF;
 static uint8_t        picked_addr[6];
 static bool           picked          = false;
@@ -155,11 +159,11 @@ static void pick_row(int row) {
 /// Repaint what changed, and send the frame only if something did
 static void refresh(bool everything) {
     if (showing_ble) {
-        // A scan changes something with every advertisement it hears, many times a second. A
-        // list nobody can read that fast only needs redrawing a few times a second.
+        // A scan changes something with every advertisement it hears, many times a second: a
+        // redraw for each would take all the time there is
         static int64_t        last_drawn = 0;
         int64_t const now = esp_timer_get_time();
-        if (!everything && now - last_drawn < 250 * 1000) {
+        if (!everything && now - last_drawn < 50 * 1000) {
             return;
         }
         ble_get_snapshot(&ble);
@@ -173,8 +177,9 @@ static void refresh(bool everything) {
                 return;
             }
         }
+        logtail_get(&log_tail);
         int const row = ble.status == BLE_STATUS_SCANNING ? picked_row() : -1;
-        if (screen_refresh_ble(&ble, row, everything)) {
+        if (screen_refresh_ble(&ble, row, &log_tail, everything)) {
             blit();
             last_drawn = now;
         }
@@ -183,14 +188,25 @@ static void refresh(bool everything) {
 
     badge_hid_state_t state;
     badge_hid_get_state(&state);
+    int64_t const start = esp_timer_get_time();
     if (screen_refresh(&state, everything)) {
+        int64_t const drawn = esp_timer_get_time();
         blit();
+        int64_t const sent = esp_timer_get_time();
+        // To the log on the card: where the time of a slow frame goes
+        if (sent - start > 20 * 1000) {
+            ESP_LOGI(TAG, "Slow frame: %d ms drawing, %d ms sending", (int)((drawn - start) / 1000),
+                     (int)((sent - drawn) / 1000));
+        }
     }
 }
 
 void app_main(void) {
     // Start the GPIO interrupt service
     gpio_install_isr_service(0);
+
+    // The console goes quiet once USB runs as a host: keep the log for the screen
+    logtail_start();
 
     // Initialize the Non Volatile Storage service
     esp_err_t res = nvs_flash_init();
@@ -213,6 +229,12 @@ void app_main(void) {
 
     if (bsp_device_get_name(device_name, sizeof(device_name)) != ESP_OK) {
         device_name[0] = '\0';
+    }
+
+    // The log to the card too, when there is one: the console is gone once USB runs as a host
+    if (bsp_storage_mount(BSP_STORAGE_TYPE_SDCARD, "/sd") == ESP_OK) {
+        mkdir("/sd/usb-hid-host", 0777);
+        logtail_to_file("/sd/usb-hid-host/log.txt");
     }
 
     // Get display parameters and rotation
@@ -280,7 +302,7 @@ void app_main(void) {
 
         // Sticks and mouse movement do not turn into BSP events, so the queue is polled rather
         // than waited on and the reports are picked up in between
-        if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(40)) == pdTRUE) {
+        if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(10)) == pdTRUE) {
             switch (event.type) {
                 case INPUT_EVENT_TYPE_KEYBOARD: {
                     if (event.args_keyboard.ascii == '\b' || event.args_keyboard.ascii == '\t') {
@@ -336,6 +358,8 @@ void app_main(void) {
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_RETURN && row >= 0) {
                             ble_connect(&ble.devices[row]);
                             refresh(true);
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_ESC) {
+                            ble_cancel();
                         }
                     }
 

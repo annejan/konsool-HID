@@ -513,7 +513,26 @@ static char const* ble_kind_text(ble_kind_t kind) {
     }
 }
 
-static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* ble, int selected) {
+/// The end of the log, newest line at the bottom
+static void draw_log(float x, float top, float bottom, logtail_t const* log) {
+    float const line_h = 15;
+    int const   fits   = (int)((bottom - top) / line_h);
+    int         first  = LOGTAIL_LINES - fits;
+    if (first < 0) {
+        first = 0;
+    }
+    float line_y = top;
+    for (int i = first; i < LOGTAIL_LINES; i++) {
+        if (log->lines[i][0] == '\0') {
+            continue;
+        }
+        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 11, x, line_y, log->lines[i]);
+        line_y += line_h;
+    }
+}
+
+static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* ble, int selected,
+                     logtail_t const* log) {
     char title[96];
     if (ble->status == BLE_STATUS_CONNECTING || ble->status == BLE_STATUS_CONNECTED) {
         snprintf(title, sizeof(title), "Bluetooth LE - %s: %s", ble_status_text(ble), ble->peer);
@@ -534,12 +553,18 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
     }
     if (ble->status == BLE_STATUS_CONNECTING) {
         pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
-                      "Pairing and reading its HID service. This takes a few seconds.");
+                      "Pairing and reading its HID service. Esc gives up.");
+        float log_top = top + 34;
+        if (ble->error[0] != '\0') {
+            pax_draw_text(fb, COL_ACCENT, pax_font_saira_regular, 16, x + 14, top + 26, ble->error);
+            log_top += 24;
+        }
+        draw_log(x + 14, log_top, y + h - 8, log);
         return;
     }
     if (ble->status == BLE_STATUS_CONNECTED) {
         pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
-                      "Press F4 to see what it sends.");
+                      "Press F4 to see what it sends. Esc hangs up.");
         return;
     }
     if (ble->error[0] != '\0') {
@@ -588,17 +613,20 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
     }
 }
 
-bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, bool everything) {
+bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, logtail_t const* log, bool everything) {
     static uint32_t drawn_generation = 0;
     static int      drawn_selected   = -1;
-    if (!everything && ble->generation == drawn_generation && selected == drawn_selected) {
+    static uint32_t drawn_log        = 0;
+    bool const      log_changed = ble->status == BLE_STATUS_CONNECTING && log->sequence != drawn_log;
+    if (!everything && ble->generation == drawn_generation && selected == drawn_selected && !log_changed) {
         return false;
     }
     if (everything) {
         draw_chrome(HINTS_BLE);
     }
-    draw_ble(rect_page.x, rect_page.y, rect_page.w, rect_page.h, ble, selected);
+    draw_ble(rect_page.x, rect_page.y, rect_page.w, rect_page.h, ble, selected, log);
     drawn_generation = ble->generation;
+    drawn_log        = log->sequence;
     drawn_selected   = selected;
     return true;
 }

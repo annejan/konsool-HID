@@ -124,7 +124,8 @@ int main(void) {
     ble.devices[3] = (ble_device_t){{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}, 0, "[TV] Samsung 7 Series", -78, BLE_KIND_OTHER, 0};
     ble.devices[4] = (ble_device_t){{0x99, 0x88, 0x77, 0x66, 0x55, 0x44}, 1, "", -95, BLE_KIND_OTHER, 0};
     screen_init(&buf, "Tanmatsu");
-    screen_refresh_ble(&ble, 1, true);
+    static logtail_t log = {0};
+    screen_refresh_ble(&ble, 1, &log, true);
     save(&buf, "bluetooth");
 
     pax_buf_destroy(&buf);

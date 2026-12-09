@@ -5,6 +5,7 @@ idf_component_register(
 		"main.c"
 		"screen.c"
 		"ble.c"
+		"logtail.c"
 	PRIV_REQUIRES
 		esp_lcd
 		fatfs

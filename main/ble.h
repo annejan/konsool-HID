@@ -68,6 +68,9 @@ void ble_start(void);
 /// device goes away, or when connecting fails. Does nothing unless the status is SCANNING.
 void ble_connect(ble_device_t const* device);
 
+/// @brief Give up connecting, or hang up the device that is connected, and scan again
+void ble_cancel(void);
+
 
 /// Copy the current state out
 void ble_get_snapshot(ble_snapshot_t* out);
