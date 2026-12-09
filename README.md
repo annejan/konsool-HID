@@ -51,7 +51,8 @@ Limits:
 
 - Only gamepads. A Bluetooth keyboard or mouse goes to the gamepad parser.
 - No automatic reconnect: select the pad and press Enter after each start.
-- Legacy pairing. LE Secure Connections pairing failed with the Stadia (DHKey Check Failed).
+- Pairing uses LE Secure Connections, with NimBLE's crypto on mbedTLS. With the default,
+  TinyCrypt, the Stadia refused the pairing (DHKey Check Failed).
 - ESP-IDF 6.0.2's `esp_hid` cannot connect a BLE device over NimBLE. `components/esp_hid` is a
   patched copy, see its `KONSOOL-HID.md`.
 
@@ -73,8 +74,17 @@ Measured with `idf.py size` on the two builds. The Bluetooth build also contains
 - the debug log lines of `esp_hid`;
 - the log on the SD card.
 
-Not measured yet: the heap that NimBLE and ESP-Hosted take at run time, the CPU time of their
-tasks, and the battery drain of the powered C6.
+At run time, Bluetooth takes internal RAM from the heap, and no PSRAM. Free internal heap, from
+the app's log on the badge:
+
+| | Free internal heap | Taken |
+|---|---|---|
+| Before Bluetooth | 432K | |
+| Radio, ESP-Hosted and NimBLE up, scanning | 389K to 390K | 42K to 43K |
+| A Stadia pad connected | 384K to 387K | 3K to 6K more |
+
+So Bluetooth takes about 20K of static RAM and about 48K of heap, all internal RAM. Not measured
+yet: the CPU time of its tasks, and the battery drain of the powered C6.
 
 ## Requirements
 

@@ -448,9 +448,9 @@ static void start_task(void* arg) {
     }
     ble_store_config_init();  // Bonds, kept in NVS
 
-    // Secure Connections pairing with a Stadia pad failed: the pad answered DHKey Check Failed
-    // (0x50B). Legacy pairing tells apart whether the key computation or the addresses are wrong.
-    ble_hs_cfg.sm_sc = 0;
+    // esp_hidh asks for LE Secure Connections. With NimBLE's default crypto, TinyCrypt, that
+    // failed: a Stadia pad answered DHKey Check Failed (0x50B). sdkconfigs/tanmatsu selects
+    // mbedTLS instead (CONFIG_BT_NIMBLE_CRYPTO_STACK_MBEDTLS), and the same pad pairs.
 
     ble_gap_event_listener_register(&gap_listener, gap_watch, NULL);
 
