@@ -12,6 +12,7 @@ idf_component_register(
 		badge-bsp
 		usb
 		bt
+		esp_hid
 		esp_timer
 		tanmatsu-wifi
 		esp-hosted-tanmatsu

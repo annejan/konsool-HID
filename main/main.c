@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 #include "badge_hid_host.h"
 #include "ble.h"
 #include "esp_timer.h"
@@ -121,19 +122,59 @@ static char const* navigation_key_name(bsp_input_navigation_key_t key) {
 
 static bool showing_ble = false;
 
+// The Bluetooth page: what it showed last, and the device picked on it. The pick is kept by
+// address, because the list sorts itself again with every advertisement.
+static ble_snapshot_t ble;  // Too big for the main task's stack
+static ble_status_t   ble_status_seen = BLE_STATUS_OFF;
+static uint8_t        picked_addr[6];
+static bool           picked          = false;
+
+/// Where the picked device is in the list now, or the first one when it is gone
+static int picked_row(void) {
+    if (ble.count == 0) {
+        return -1;
+    }
+    for (int i = 0; i < ble.count; i++) {
+        if (picked && memcmp(ble.devices[i].addr, picked_addr, 6) == 0) {
+            return i;
+        }
+    }
+    memcpy(picked_addr, ble.devices[0].addr, 6);
+    picked = true;
+    return 0;
+}
+
+static void pick_row(int row) {
+    if (row < 0 || row >= ble.count) {
+        return;
+    }
+    memcpy(picked_addr, ble.devices[row].addr, 6);
+    picked = true;
+}
+
 /// Repaint what changed, and send the frame only if something did
 static void refresh(bool everything) {
     if (showing_ble) {
         // A scan changes something with every advertisement it hears, many times a second. A
         // list nobody can read that fast only needs redrawing a few times a second.
         static int64_t        last_drawn = 0;
-        static ble_snapshot_t ble;  // Too big for the main task's stack
-        int64_t const         now = esp_timer_get_time();
+        int64_t const now = esp_timer_get_time();
         if (!everything && now - last_drawn < 250 * 1000) {
             return;
         }
         ble_get_snapshot(&ble);
-        if (screen_refresh_ble(&ble, everything)) {
+        if (ble.status != ble_status_seen) {
+            bool const just_connected = ble.status == BLE_STATUS_CONNECTED;
+            ble_status_seen           = ble.status;
+            if (just_connected) {
+                // Show what the device sends rather than the list it was picked from
+                showing_ble = false;
+                refresh(true);
+                return;
+            }
+        }
+        int const row = ble.status == BLE_STATUS_SCANNING ? picked_row() : -1;
+        if (screen_refresh_ble(&ble, row, everything)) {
             blit();
             last_drawn = now;
         }
@@ -282,6 +323,20 @@ void app_main(void) {
                             ble_start();
                         }
                         refresh(true);
+                    }
+                    if (showing_ble && event.args_navigation.state) {
+                        // The list as it was last drawn, so a key acts on what is on screen
+                        int const row = picked_row();
+                        if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_UP) {
+                            pick_row(row - 1);
+                            refresh(false);
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_DOWN) {
+                            pick_row(row + 1);
+                            refresh(false);
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_RETURN && row >= 0) {
+                            ble_connect(&ble.devices[row]);
+                            refresh(true);
+                        }
                     }
 
                     snprintf(line, sizeof(line),

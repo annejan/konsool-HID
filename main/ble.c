@@ -2,7 +2,9 @@
  * Bluetooth LE over the radio coprocessor, see ble.h
  *
  * The order of bringing it up follows ESP-Hosted's example host_nimble_bleprph_host_only_vhci:
- * open the link to the coprocessor, start its BT controller, then NimBLE.
+ * open the link to the coprocessor, start its BT controller, then NimBLE. Connecting and the HID
+ * side follow ESP-IDF's example esp_hid_host: ESP-IDF's esp_hidh connects, pairs, finds the HID
+ * service and reads the report map, and hands over each input report.
  *
  * SPDX-FileCopyrightText: 2025 Badge.Team
  *
@@ -12,7 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "badge_hid_host.h"
 #include "bsp/power.h"
+#include "esp_hidh.h"
 #include "esp_hosted.h"
 #include "esp_hosted_misc.h"
 #include "esp_log.h"
@@ -39,6 +43,15 @@ static portMUX_TYPE   lock     = portMUX_INITIALIZER_UNLOCKED;
 static ble_snapshot_t state    = {0};
 static bool           started  = false;
 static uint8_t        own_addr = 0;
+
+// Set while connecting or connected, so the end of a scan does not start the next one
+static volatile bool busy = false;
+
+// The device to connect to, handed from ble_connect() to the task that connects
+static ble_device_t target;
+
+// Not in a header of NimBLE: the example that uses it declares it the same way
+void ble_store_config_init(void);
 
 static uint32_t now_ms(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
@@ -154,7 +167,9 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
             heard(&event->disc);
             return 0;
         case BLE_GAP_EVENT_DISC_COMPLETE:
-            scan();  // Never stop listening
+            if (!busy) {
+                scan();  // Never stop listening, unless a connection needs the radio
+            }
             return 0;
         default:
             return 0;
@@ -162,6 +177,9 @@ static int gap_event(struct ble_gap_event* event, void* arg) {
 }
 
 static void scan(void) {
+    if (ble_gap_disc_active()) {
+        return;
+    }
     struct ble_gap_disc_params params = {
         .passive           = 0,  // Ask for scan responses: that is where most devices put their name
         .filter_duplicates = 0,  // Keep hearing them, so the signal strength stays current
@@ -171,7 +189,113 @@ static void scan(void) {
         fail("scan did not start", rc);
         return;
     }
-    set_status(BLE_STATUS_SCANNING, NULL);
+    taskENTER_CRITICAL(&lock);
+    state.status = BLE_STATUS_SCANNING;  // Keeps the error, so a failed connect stays readable
+    state.generation++;
+    taskEXIT_CRITICAL(&lock);
+}
+
+/// Back to scanning after a connection ended or never started, with what went wrong
+static void connection_over(char const* error) {
+    taskENTER_CRITICAL(&lock);
+    strlcpy(state.error, error != NULL ? error : "", sizeof(state.error));
+    state.peer[0] = '\0';
+    taskEXIT_CRITICAL(&lock);
+    busy = false;
+    scan();
+}
+
+static void connect_task(void* arg) {
+    // The controller cannot scan and connect at once
+    ble_gap_disc_cancel();
+
+    // Blocks until connected, paired and the HID service is read, or until it fails
+    esp_hidh_dev_t* dev = esp_hidh_dev_open(target.addr, ESP_HID_TRANSPORT_BLE, target.addr_type);
+    if (dev == NULL) {
+        ESP_LOGW(TAG, "Could not connect to %s", target.name);
+        connection_over("could not connect");
+    }
+    vTaskDelete(NULL);
+}
+
+void ble_connect(ble_device_t const* device) {
+    taskENTER_CRITICAL(&lock);
+    bool const ready = state.status == BLE_STATUS_SCANNING && !busy;
+    if (ready) {
+        busy   = true;
+        target = *device;
+        state.status = BLE_STATUS_CONNECTING;
+        state.error[0] = '\0';
+        strlcpy(state.peer, device->name[0] != '\0' ? device->name : "(no name)", sizeof(state.peer));
+        state.generation++;
+    }
+    taskEXIT_CRITICAL(&lock);
+    if (!ready) {
+        return;
+    }
+    if (xTaskCreate(connect_task, "ble_connect", 4096, NULL, 5, NULL) != pdPASS) {
+        connection_over("no memory for a task");
+    }
+}
+
+/// What esp_hidh tells about the device, on its own event task
+static void hidh_event(void* arg, esp_event_base_t base, int32_t id, void* data) {
+    esp_hidh_event_data_t* param = data;
+    switch ((esp_hidh_event_t)id) {
+        case ESP_HIDH_OPEN_EVENT: {
+            esp_hidh_dev_t* dev = param->open.dev;
+            if (param->open.status != ESP_OK || dev == NULL) {
+                connection_over("could not open");
+                break;
+            }
+            size_t                    num_maps = 0;
+            esp_hid_raw_report_map_t* maps     = NULL;
+            if (esp_hidh_dev_report_maps_get(dev, &num_maps, &maps) != ESP_OK || num_maps == 0) {
+                esp_hidh_dev_close(dev);  // The close event goes back to scanning
+                break;
+            }
+            char const* name = esp_hidh_dev_name_get(dev);
+            // A device with more than one report map is rare: the first is the one with the input
+            badge_hid_bt_connected(maps[0].data, maps[0].len, esp_hidh_dev_vendor_id_get(dev),
+                                   esp_hidh_dev_product_id_get(dev), name != NULL ? name : target.name);
+            taskENTER_CRITICAL(&lock);
+            state.status = BLE_STATUS_CONNECTED;
+            if (name != NULL && name[0] != '\0') {
+                strlcpy(state.peer, name, sizeof(state.peer));
+            }
+            state.generation++;
+            taskEXIT_CRITICAL(&lock);
+            break;
+        }
+        case ESP_HIDH_INPUT_EVENT: {
+            if (param->input.map_index != 0) {
+                break;
+            }
+            // Over USB the report ID is the first byte of the report. Over Bluetooth each report
+            // has a characteristic of its own and comes without it, so put it back.
+            uint8_t report[65];
+            int     length = 0;
+            if (param->input.report_id != 0) {
+                report[length++] = (uint8_t)param->input.report_id;
+            }
+            size_t copy = param->input.length;
+            if (copy > sizeof(report) - length) {
+                copy = sizeof(report) - length;
+            }
+            memcpy(report + length, param->input.data, copy);
+            badge_hid_bt_report(report, length + (int)copy);
+            break;
+        }
+        case ESP_HIDH_CLOSE_EVENT: {
+            char reason[48];
+            snprintf(reason, sizeof(reason), "disconnected (%d)", param->close.reason);
+            badge_hid_bt_disconnected();
+            connection_over(reason);
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 static void on_sync(void) {
@@ -241,8 +365,23 @@ static void start_task(void* arg) {
         vTaskDelete(NULL);
     }
 
-    ble_hs_cfg.sync_cb  = on_sync;
-    ble_hs_cfg.reset_cb = on_reset;
+    ble_hs_cfg.sync_cb         = on_sync;
+    ble_hs_cfg.reset_cb        = on_reset;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+
+    // After the callbacks above: esp_hidh wraps them, and sets up pairing with bonding
+    esp_hidh_config_t const hidh_config = {
+        .callback         = hidh_event,
+        .event_stack_size = 4096,
+        .callback_arg     = NULL,
+    };
+    res = esp_hidh_init(&hidh_config);
+    if (res != ESP_OK) {
+        fail("HID host init", res);
+        vTaskDelete(NULL);
+    }
+    ble_store_config_init();  // Bonds, kept in NVS
+
     nimble_port_freertos_init(host_task);
 
     vTaskDelete(NULL);

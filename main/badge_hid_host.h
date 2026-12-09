@@ -97,5 +97,17 @@ void badge_hid_get_state(badge_hid_state_t* out);
 esp_err_t badge_hid_init(QueueHandle_t event_queue);
 esp_err_t badge_hid_deinit(void);
 
+/// @brief A Bluetooth HID device connected: read its reports the way a USB one is read
+///
+/// Only gamepads for now: the report map goes to the gamepad parser, as for a USB device that
+/// is not a boot keyboard or mouse. Called by ble.c.
+void badge_hid_bt_connected(const uint8_t* desc, size_t desc_len, uint16_t vid, uint16_t pid, const char* name);
+
+/// @brief One input report from the Bluetooth device, with its report ID in front when it has one
+void badge_hid_bt_report(const uint8_t* data, int length);
+
+/// @brief The Bluetooth device went away
+void badge_hid_bt_disconnected(void);
+
 void badge_hid_register_mouse_driver(const mouse_driver_t* driver);
 void badge_hid_unregister_mouse_driver(void);

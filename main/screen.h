@@ -32,5 +32,6 @@ void screen_set_event(screen_event_t kind, char const* line);
 /// so the caller knows whether to send the frame to the panel.
 bool screen_refresh(badge_hid_state_t const* state, bool everything);
 
-/// Draw the Bluetooth page instead of the HID one. Returns whether anything was drawn.
-bool screen_refresh_ble(ble_snapshot_t const* ble, bool everything);
+/// Draw the Bluetooth page instead of the HID one, with row `selected` marked as the one Enter
+/// connects to (-1 for none). Returns whether anything was drawn.
+bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, bool everything);

@@ -397,7 +397,7 @@ static void draw_chrome(char const* hints) {
 }
 
 static char const HINTS_HID[] = "F1 launcher   F2 backlight off   F3 backlight on   F4 bluetooth";
-static char const HINTS_BLE[] = "F1 launcher   F2 backlight off   F3 backlight on   F4 back";
+static char const HINTS_BLE[] = "F1 launcher   F2/F3 backlight   F4 back   up/down pick   enter connect";
 
 static bool device_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
     return a->device_connected != b->device_connected || a->vid != b->vid || a->pid != b->pid;
@@ -487,6 +487,10 @@ static char const* ble_status_text(ble_snapshot_t const* ble) {
             return "starting the radio...";
         case BLE_STATUS_SCANNING:
             return "scanning";
+        case BLE_STATUS_CONNECTING:
+            return "connecting";
+        case BLE_STATUS_CONNECTED:
+            return "connected";
         case BLE_STATUS_FAILED:
         default:
             return "failed";
@@ -509,10 +513,14 @@ static char const* ble_kind_text(ble_kind_t kind) {
     }
 }
 
-static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* ble) {
+static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* ble, int selected) {
     char title[96];
-    snprintf(title, sizeof(title), "Bluetooth LE - %s", ble_status_text(ble));
-    float const top = card(x, y, w, h, title);
+    if (ble->status == BLE_STATUS_CONNECTING || ble->status == BLE_STATUS_CONNECTED) {
+        snprintf(title, sizeof(title), "Bluetooth LE - %s: %s", ble_status_text(ble), ble->peer);
+    } else {
+        snprintf(title, sizeof(title), "Bluetooth LE - %s", ble_status_text(ble));
+    }
+    float top = card(x, y, w, h, title);
 
     char text[96];
     if (ble->status == BLE_STATUS_FAILED) {
@@ -524,6 +532,21 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
         pax_vec2f size = pax_text_size(pax_font_sky_mono, 13, text);
         pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + w - 14 - size.x, y + 10, text);
     }
+    if (ble->status == BLE_STATUS_CONNECTING) {
+        pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
+                      "Pairing and reading its HID service. This takes a few seconds.");
+        return;
+    }
+    if (ble->status == BLE_STATUS_CONNECTED) {
+        pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
+                      "Press F4 to see what it sends.");
+        return;
+    }
+    if (ble->error[0] != '\0') {
+        // What happened to the last connection, above the list
+        pax_draw_text(fb, COL_ACCENT, pax_font_sky_mono, 13, x + 14, top + 2, ble->error);
+        top += 22;
+    }
 
     float const row_h = 22;
     int const   rows  = (int)((y + h - top - 8) / row_h);
@@ -532,8 +555,12 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
         float const         row_y = top + i * row_h;
         bool const          hid   = d->kind != BLE_KIND_OTHER;
 
-        if (hid) {
+        if (i == selected) {
+            pax_draw_round_rect(fb, COL_LINE, x + 8, row_y - 1, w - 16, row_h - 2, 5);
+        } else if (hid) {
             pax_draw_round_rect(fb, COL_BG, x + 8, row_y - 1, w - 16, row_h - 2, 5);
+        }
+        if (hid) {
             pax_draw_round_rect(fb, COL_ACCENT, x + 8, row_y - 1, 3, row_h - 2, 2);
         }
 
@@ -561,16 +588,18 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
     }
 }
 
-bool screen_refresh_ble(ble_snapshot_t const* ble, bool everything) {
+bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, bool everything) {
     static uint32_t drawn_generation = 0;
-    if (!everything && ble->generation == drawn_generation) {
+    static int      drawn_selected   = -1;
+    if (!everything && ble->generation == drawn_generation && selected == drawn_selected) {
         return false;
     }
     if (everything) {
         draw_chrome(HINTS_BLE);
     }
-    draw_ble(rect_page.x, rect_page.y, rect_page.w, rect_page.h, ble);
+    draw_ble(rect_page.x, rect_page.y, rect_page.w, rect_page.h, ble, selected);
     drawn_generation = ble->generation;
+    drawn_selected   = selected;
     return true;
 }
 

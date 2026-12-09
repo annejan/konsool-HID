@@ -1,6 +1,6 @@
 /*
- * Bluetooth LE over the radio coprocessor: for now it only scans, and keeps a list of what it
- * hears, so the screen can show whether the link to the radio works at all.
+ * Bluetooth LE over the radio coprocessor: scans, keeps a list of what it hears, and connects to
+ * one HID device at a time. Its reports go to the same parsing as those of a USB device.
  *
  * The P4 has no radio of its own. The ESP32-C6 runs the BLE controller and hands its HCI to the
  * P4 over the ESP-Hosted SDIO link, and NimBLE runs here on the P4 as the host.
@@ -21,6 +21,8 @@ typedef enum {
     BLE_STATUS_OFF,       ///< Not started: the radio stays off until someone asks for it
     BLE_STATUS_STARTING,  ///< Powering the radio, opening the link, starting the controller
     BLE_STATUS_SCANNING,  ///< Up and listening for advertisements
+    BLE_STATUS_CONNECTING,  ///< Connecting, pairing and reading the report map of one device
+    BLE_STATUS_CONNECTED,   ///< One device is connected and its reports are being read
     BLE_STATUS_FAILED,    ///< Something on the way up failed, see error
 } ble_status_t;
 
@@ -48,7 +50,8 @@ typedef struct {
 /// A copy of everything there is to show, taken in one go
 typedef struct {
     ble_status_t status;
-    char         error[48];  ///< What failed, when status is BLE_STATUS_FAILED
+    char         error[48];  ///< What failed: the start when FAILED, else the last connect
+    char         peer[32];   ///< The device that is connected, or being connected to
     uint32_t     generation;  ///< Bumped on every change, so a reader can tell when to redraw
     uint32_t     adverts;     ///< Advertisements heard in all, a sign of life even when the list is full
     uint8_t      count;
@@ -58,6 +61,13 @@ typedef struct {
 /// Power the radio and start scanning, in a task of its own. Returns at once; calling it again
 /// does nothing.
 void ble_start(void);
+
+/// @brief Connect to one device from the list, in the background
+///
+/// Stops the scan, connects, pairs and reads the report map. The scan starts again when the
+/// device goes away, or when connecting fails. Does nothing unless the status is SCANNING.
+void ble_connect(ble_device_t const* device);
+
 
 /// Copy the current state out
 void ble_get_snapshot(ble_snapshot_t* out);

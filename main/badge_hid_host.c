@@ -643,6 +643,45 @@ static void utf16le_to_ascii(char* dest, const wchar_t* src, size_t max_len) {
     dest[i] = '\0';
 }
 
+/// Forget the pad and let go of its buttons, after it went away. Its last report stays otherwise,
+/// and a stale stick position would come back to life with the next device.
+static void forget_gamepad(void) {
+    release_held_buttons();
+    taskENTER_CRITICAL(&hid_state_lock);
+    hid_state.sequence++;
+    hid_state.device_connected = false;
+    hid_state.gamepad_seen     = false;
+    memset((void*)&hid_state.gamepad, 0, sizeof(hid_state.gamepad));
+    hid_state.gamepad.lx = hid_state.gamepad.ly = 128;
+    hid_state.gamepad.rx = hid_state.gamepad.ry = 128;
+    taskEXIT_CRITICAL(&hid_state_lock);
+}
+
+void badge_hid_bt_connected(const uint8_t* desc, size_t desc_len, uint16_t vid, uint16_t pid, const char* name) {
+    ESP_LOGI(TAG, "Bluetooth device %04X:%04X %s connected", vid, pid, name);
+
+    taskENTER_CRITICAL(&hid_state_lock);
+    hid_state.sequence++;
+    hid_state.device_connected = true;
+    hid_state.vid              = vid;
+    hid_state.pid              = pid;
+    strlcpy((char*)hid_state.protocol, "bluetooth", sizeof(hid_state.protocol));
+    strlcpy((char*)hid_state.manufacturer, "", sizeof(hid_state.manufacturer));
+    strlcpy((char*)hid_state.product, name != NULL ? name : "", sizeof(hid_state.product));
+    taskEXIT_CRITICAL(&hid_state_lock);
+
+    decode_descriptor_register_driver(desc, (int)desc_len, HID_PROTOCOL_NONE, vid, pid);
+}
+
+void badge_hid_bt_report(const uint8_t* data, int length) {
+    hid_host_generic_report_callback(data, length);
+}
+
+void badge_hid_bt_disconnected(void) {
+    ESP_LOGI(TAG, "Bluetooth device disconnected");
+    forget_gamepad();
+}
+
 void badge_hid_register_mouse_driver(const mouse_driver_t* driver) {
     active_mouse_driver = driver;
 }
