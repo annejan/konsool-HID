@@ -63,14 +63,15 @@ flash and static RAM. Compared with `main` before Bluetooth (05bec01):
 
 | | Without Bluetooth | With Bluetooth | Difference |
 |---|---|---|---|
-| `application.bin` | 571K, 9 AppFS pages | 1124K, 18 AppFS pages | +553K, about twice the size |
-| Code in flash (`.text`) | 357K | 723K | +366K |
-| Constant data in flash (`.rodata`) | 118K | 301K | +183K |
-| Static internal RAM (`.bss`, `.data`, IRAM code) | 104K | 124K | +20K |
+| `application.bin` | 571K, 9 AppFS pages | 1213K, 19 AppFS pages | +642K, more than twice the size |
+| Code in flash (`.text`) | 357K | 792K | +435K |
+| Constant data in flash (`.rodata`) | 118K | 321K | +203K |
+| Static internal RAM (`.bss`, `.data`, IRAM code) | 104K | 124K | +21K |
 
 Measured with `idf.py size` on the two builds. The Bluetooth build also contains:
 
 - the ESP-Hosted Wi-Fi API, which `tanmatsu-wifi` brings in and this app does not use;
+- mbedTLS for the pairing crypto, about 89K of it;
 - the debug log lines of `esp_hid`;
 - the log on the SD card.
 
@@ -83,7 +84,7 @@ the app's log on the badge:
 | Radio, ESP-Hosted and NimBLE up, scanning | 389K to 390K | 42K to 43K |
 | A Stadia pad connected | 384K to 387K | 3K to 6K more |
 
-So Bluetooth takes about 20K of static RAM and about 48K of heap, all internal RAM. Not measured
+So Bluetooth takes about 21K of static RAM and about 48K of heap, all internal RAM. Not measured
 yet: the CPU time of its tasks, and the battery drain of the powered C6.
 
 ## Requirements
