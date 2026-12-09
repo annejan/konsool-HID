@@ -16,6 +16,7 @@
 #include <string.h>
 #include "badge_hid_host.h"
 #include "bsp/power.h"
+#include "esp_heap_caps.h"
 #include "esp_hidh.h"
 #include "esp_hosted.h"
 #include "esp_hosted_misc.h"
@@ -55,6 +56,14 @@ static volatile int target_conn = -1;
 
 // Not in a header of NimBLE: the example that uses it declares it the same way
 void ble_store_config_init(void);
+
+/// Free heap, to the log on the card: what Bluetooth costs at run time
+static void log_heap(char const* when) {
+    ESP_LOGI(TAG, "Heap %s: %u K internal free (smallest %u K), %u K PSRAM free", when,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+}
 
 static uint32_t now_ms(void) {
     return (uint32_t)(esp_timer_get_time() / 1000);
@@ -312,6 +321,7 @@ static void hidh_event(void* arg, esp_event_base_t base, int32_t id, void* data)
             badge_hid_bt_connected(maps[0].data, maps[0].len, esp_hidh_dev_vendor_id_get(dev),
                                    esp_hidh_dev_product_id_get(dev), name != NULL ? name : target.name);
             ESP_LOGI(TAG, "Report map read, connected");
+            log_heap("with a device connected");
             taskENTER_CRITICAL(&lock);
             state.status = BLE_STATUS_CONNECTED;
             if (name != NULL && name[0] != '\0') {
@@ -377,6 +387,7 @@ static void host_task(void* arg) {
 }
 
 static void start_task(void* arg) {
+    log_heap("before Bluetooth");
     // The launcher turns the radio off before it starts an app. ESP-Hosted does not survive being
     // opened again on a live link, so a radio that is on anyway is restarted first.
     bsp_radio_state_t previous = BSP_POWER_RADIO_STATE_OFF;
@@ -444,6 +455,7 @@ static void start_task(void* arg) {
     ble_gap_event_listener_register(&gap_listener, gap_watch, NULL);
 
     nimble_port_freertos_init(host_task);
+    log_heap("with Bluetooth up");
 
     vTaskDelete(NULL);
 }

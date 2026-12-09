@@ -35,6 +35,47 @@ the axes, the hat switch and the buttons sit in a report and knows the quirks of
 nudge before they say anything. What is left in this project is `main/badge_hid_drivers.c`, which
 turns that into the named buttons and byte sized axes the rest of the firmware navigates by.
 
+## Bluetooth
+
+The Tanmatsu's ESP32-P4 has no radio. The ESP32-C6 next to it runs the Bluetooth LE controller,
+and the P4 talks to that controller over the ESP-Hosted SDIO link. NimBLE runs on the P4 as the
+host. The C6 supports only Bluetooth LE, so pads that need Bluetooth Classic (DualShock 4,
+DualSense, Switch Pro) cannot connect.
+
+Press F4 to open the Bluetooth page. Up and down select a device, Enter connects to it, and Esc
+gives up or hangs up. The app pairs, reads the HID report map and sends each report to the same
+parser as a USB device. Bonds stay in NVS. Tested with a Stadia pad in Bluetooth mode: all buttons
+and both sticks work.
+
+Limits:
+
+- Only gamepads. A Bluetooth keyboard or mouse goes to the gamepad parser.
+- No automatic reconnect: select the pad and press Enter after each start.
+- Legacy pairing. LE Secure Connections pairing failed with the Stadia (DHKey Check Failed).
+- ESP-IDF 6.0.2's `esp_hid` cannot connect a BLE device over NimBLE. `components/esp_hid` is a
+  patched copy, see its `KONSOOL-HID.md`.
+
+### What Bluetooth costs
+
+The radio stays off until the Bluetooth page is first opened. Until then, Bluetooth costs only
+flash and static RAM. Compared with `main` before Bluetooth (05bec01):
+
+| | Without Bluetooth | With Bluetooth | Difference |
+|---|---|---|---|
+| `application.bin` | 571K, 9 AppFS pages | 1124K, 18 AppFS pages | +553K, about twice the size |
+| Code in flash (`.text`) | 357K | 723K | +366K |
+| Constant data in flash (`.rodata`) | 118K | 301K | +183K |
+| Static internal RAM (`.bss`, `.data`, IRAM code) | 104K | 124K | +20K |
+
+Measured with `idf.py size` on the two builds. The Bluetooth build also contains:
+
+- the ESP-Hosted Wi-Fi API, which `tanmatsu-wifi` brings in and this app does not use;
+- the debug log lines of `esp_hid`;
+- the log on the SD card.
+
+Not measured yet: the heap that NimBLE and ESP-Hosted take at run time, the CPU time of their
+tasks, and the battery drain of the powered C6.
+
 ## Requirements
 
 - ESP-IDF v6.0.2, which `make prepare` fetches into the project directory
