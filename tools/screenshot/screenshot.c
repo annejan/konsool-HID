@@ -37,6 +37,53 @@ static void save(pax_buf_t* buf, char const* name) {
     printf("%s\n", path);
 }
 
+/// Draw `target` at rest, then move it to `target` with a partial redraw, and compare with a
+/// whole redraw of `target`. Returns 1 when the pictures differ.
+static int check_partial(pax_buf_t* buf, badge_hid_state_t const* target, char const* name) {
+    badge_hid_state_t rest = *target;
+    rest.gamepad.buttons.val   = 0;
+    rest.gamepad.usage_buttons = 0;
+    rest.gamepad.lx = rest.gamepad.ly = rest.gamepad.rx = rest.gamepad.ry = 128;
+    rest.gamepad.lt = rest.gamepad.rt = 0;
+    rest.gamepad.dpad_up = rest.gamepad.dpad_down = rest.gamepad.dpad_left = rest.gamepad.dpad_right = false;
+    rest.mouse.buttons.val = 0;
+    rest.mouse_x = rest.mouse_y = rest.mouse_scroll = rest.mouse_tilt = 0;
+
+    size_t const   bytes = (size_t)pax_buf_get_width(buf) * pax_buf_get_height(buf) * 3;
+    unsigned char* whole = malloc(bytes);
+    screen_refresh(target, true);
+    memcpy(whole, pax_buf_get_pixels(buf), bytes);
+
+    screen_refresh(&rest, true);
+    screen_refresh(target, false);
+    unsigned char const* partial = pax_buf_get_pixels(buf);
+
+    size_t differ = 0;
+    int    width  = pax_buf_get_width(buf);
+    int    x0 = width, y0 = 1 << 30, x1 = -1, y1 = -1;
+    for (size_t i = 0; i < bytes; i += 3) {
+        if (memcmp(whole + i, partial + i, 3) != 0) {
+            differ++;
+            if (getenv("SHOW_DIFF") != NULL) {
+                printf("  %d,%d whole %02x%02x%02x partial %02x%02x%02x\n", (int)(i / 3) % width, (int)(i / 3) / width,
+                       whole[i + 2], whole[i + 1], whole[i], partial[i + 2], partial[i + 1], partial[i]);
+            }
+            int const x = (int)(i / 3) % width;
+            int const y = (int)(i / 3) / width;
+            x0          = x < x0 ? x : x0;
+            x1          = x > x1 ? x : x1;
+            y0          = y < y0 ? y : y0;
+            y1          = y > y1 ? y : y1;
+        }
+    }
+    if (differ != 0) {
+        printf("%s: differences between %d,%d and %d,%d\n", name, x0, y0, x1, y1);
+    }
+    free(whole);
+    printf("%s: a partial redraw differs from a whole one in %zu pixels\n", name, differ);
+    return differ != 0;
+}
+
 static badge_hid_state_t nothing(void) {
     badge_hid_state_t s = {0};
     s.gamepad.lx = s.gamepad.ly = s.gamepad.rx = s.gamepad.ry = 128;
@@ -85,6 +132,7 @@ int main(void) {
     screen_set_event(SCREEN_EVENT_NAVIGATION, "gamepad A pressed  mods 0x0");
     screen_refresh(&s, true);
     save(&buf, "gamepad");
+    badge_hid_state_t const stadia = s;
 
     // A DualShock 4 clone: Cross and L1 down, the right trigger half in
     screen_init(&buf, "Tanmatsu");
@@ -115,6 +163,13 @@ int main(void) {
     screen_set_event(SCREEN_EVENT_SCANCODE, "0x1E");
     screen_refresh(&s, true);
     save(&buf, "mouse");
+    badge_hid_state_t const mouse = s;
+
+    // A partial redraw must give the same picture as a whole one: draw the pad and the mouse at
+    // rest, move them to the states above by redrawing only what changed, and compare.
+    int failed = 0;
+    failed += check_partial(&buf, &stadia, "gamepad");
+    failed += check_partial(&buf, &mouse, "mouse");
 
     // The Bluetooth page while it scans: two HID devices and some others
     static ble_snapshot_t ble = {.status = BLE_STATUS_SCANNING, .adverts = 1234, .count = 5};
@@ -129,5 +184,5 @@ int main(void) {
     save(&buf, "bluetooth");
 
     pax_buf_destroy(&buf);
-    return 0;
+    return failed;
 }

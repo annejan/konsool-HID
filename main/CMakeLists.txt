@@ -8,6 +8,7 @@ idf_component_register(
 		"logtail.c"
 	PRIV_REQUIRES
 		esp_lcd
+		esp_driver_ppa
 		fatfs
 		nvs_flash
 		badge-bsp
