@@ -39,7 +39,10 @@ turns that into the named buttons and byte sized axes the rest of the firmware n
 
 The Tanmatsu's ESP32-P4 has no radio. The ESP32-C6 next to it runs the Bluetooth LE controller,
 and the P4 talks to that controller over the ESP-Hosted SDIO link. NimBLE runs on the P4 as the
-host. The C6 supports only Bluetooth LE, so pads that need Bluetooth Classic (DualShock 4,
+host. All of this is in a component of its own,
+[badgeteam/esp32-component-ble-hid-host](https://github.com/badgeteam/esp32-component-ble-hid-host),
+so other apps can use Bluetooth pads too. Pairings are shared: a pad paired here also connects
+to every other app that uses the component. The C6 supports only Bluetooth LE, so pads that need Bluetooth Classic (DualShock 4,
 DualSense, Switch Pro) cannot connect.
 
 Press F4 to open the Bluetooth page. Up and down select a device, Enter connects to it, and Esc
@@ -56,8 +59,8 @@ Limits:
 - Only gamepads. A Bluetooth keyboard or mouse goes to the gamepad parser.
 - Pairing uses LE Secure Connections, with NimBLE's crypto on mbedTLS. With the default,
   TinyCrypt, the Stadia refused the pairing (DHKey Check Failed).
-- ESP-IDF 6.0.2's `esp_hid` cannot connect a BLE device over NimBLE. `components/esp_hid` is a
-  patched copy, see its `KONSOOL-HID.md`.
+- ESP-IDF 6.0.2's `esp_hid` cannot connect a BLE device over NimBLE. The component below has a
+  fixed copy.
 
 ### What Bluetooth costs
 

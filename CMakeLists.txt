@@ -46,7 +46,7 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(application)
 
 # The page that connects a Bluetooth device shows the end of the log, and every step of connecting
-# is a debug line in esp_hid. Debug for all of the firmware does not build: a driver in the BSP
-# fails -Werror=use-after-free in a debug line.
-idf_component_get_property(esp_hid_lib esp_hid COMPONENT_LIB)
-target_compile_definitions(${esp_hid_lib} PRIVATE LOG_LOCAL_LEVEL=ESP_LOG_DEBUG)
+# is a debug line in ble-hid-host's copy of esp_hid. Debug for all of the firmware does not build:
+# a driver in the BSP fails -Werror=use-after-free in a debug line.
+idf_component_get_property(ble_hid_lib badgeteam__ble-hid-host COMPONENT_LIB)
+target_compile_definitions(${ble_hid_lib} PRIVATE LOG_LOCAL_LEVEL=ESP_LOG_DEBUG)

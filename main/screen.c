@@ -613,35 +613,35 @@ void screen_set_event(screen_event_t kind, char const* line) {
 // Bluetooth page
 // ---------------------------------------------------------------------------
 
-static char const* ble_status_text(ble_snapshot_t const* ble) {
+static char const* ble_hid_status_text(ble_hid_snapshot_t const* ble) {
     switch (ble->status) {
-        case BLE_STATUS_OFF:
+        case BLE_HID_STATUS_OFF:
             return "off";
-        case BLE_STATUS_STARTING:
+        case BLE_HID_STATUS_STARTING:
             return "starting the radio...";
-        case BLE_STATUS_SCANNING:
+        case BLE_HID_STATUS_SCANNING:
             return "scanning";
-        case BLE_STATUS_CONNECTING:
+        case BLE_HID_STATUS_CONNECTING:
             return "connecting";
-        case BLE_STATUS_CONNECTED:
+        case BLE_HID_STATUS_CONNECTED:
             return "connected";
-        case BLE_STATUS_FAILED:
+        case BLE_HID_STATUS_FAILED:
         default:
             return "failed";
     }
 }
 
-static char const* ble_kind_text(ble_kind_t kind) {
+static char const* ble_hid_kind_text(ble_hid_kind_t kind) {
     switch (kind) {
-        case BLE_KIND_KEYBOARD:
+        case BLE_HID_KIND_KEYBOARD:
             return "keyboard";
-        case BLE_KIND_MOUSE:
+        case BLE_HID_KIND_MOUSE:
             return "mouse";
-        case BLE_KIND_GAMEPAD:
+        case BLE_HID_KIND_GAMEPAD:
             return "gamepad";
-        case BLE_KIND_HID:
+        case BLE_HID_KIND_HID:
             return "HID";
-        case BLE_KIND_OTHER:
+        case BLE_HID_KIND_OTHER:
         default:
             return "";
     }
@@ -665,27 +665,27 @@ static void draw_log(float x, float top, float bottom, logtail_t const* log) {
     }
 }
 
-static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* ble, int selected,
+static void draw_ble(float x, float y, float w, float h, ble_hid_snapshot_t const* ble, int selected,
                      logtail_t const* log) {
     char title[96];
-    if (ble->status == BLE_STATUS_CONNECTING || ble->status == BLE_STATUS_CONNECTED) {
-        snprintf(title, sizeof(title), "Bluetooth LE - %s: %s", ble_status_text(ble), ble->peer);
+    if (ble->status == BLE_HID_STATUS_CONNECTING || ble->status == BLE_HID_STATUS_CONNECTED) {
+        snprintf(title, sizeof(title), "Bluetooth LE - %s: %s", ble_hid_status_text(ble), ble->peer);
     } else {
-        snprintf(title, sizeof(title), "Bluetooth LE - %s", ble_status_text(ble));
+        snprintf(title, sizeof(title), "Bluetooth LE - %s", ble_hid_status_text(ble));
     }
     float top = card(x, y, w, h, title);
 
     char text[96];
-    if (ble->status == BLE_STATUS_FAILED) {
+    if (ble->status == BLE_HID_STATUS_FAILED) {
         pax_draw_text(fb, COL_ACCENT, pax_font_saira_regular, 16, x + 14, top + 4, ble->error);
         return;
     }
-    if (ble->status == BLE_STATUS_SCANNING) {
+    if (ble->status == BLE_HID_STATUS_SCANNING) {
         snprintf(text, sizeof(text), "%u devices, %" PRIu32 " advertisements heard", ble->count, ble->adverts);
         pax_vec2f size = pax_text_size(pax_font_sky_mono, 13, text);
         pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + w - 14 - size.x, y + 10, text);
     }
-    if (ble->status == BLE_STATUS_CONNECTING) {
+    if (ble->status == BLE_HID_STATUS_CONNECTING) {
         pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
                       "Pairing and reading its HID service. Esc gives up.");
         float log_top = top + 34;
@@ -696,7 +696,7 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
         draw_log(x + 14, log_top, y + h - 8, log);
         return;
     }
-    if (ble->status == BLE_STATUS_CONNECTED) {
+    if (ble->status == BLE_HID_STATUS_CONNECTED) {
         pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
                       "Press F4 to see what it sends. Esc hangs up.");
         return;
@@ -710,9 +710,9 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
     float const row_h = 22;
     int const   rows  = (int)((y + h - top - 8) / row_h);
     for (int i = 0; i < ble->count && i < rows; i++) {
-        ble_device_t const* d     = &ble->devices[i];
+        ble_hid_device_t const* d     = &ble->devices[i];
         float const         row_y = top + i * row_h;
-        bool const          hid   = d->kind != BLE_KIND_OTHER;
+        bool const          hid   = d->kind != BLE_HID_KIND_OTHER;
 
         if (i == selected) {
             pax_draw_round_rect(fb, COL_LINE, x + 8, row_y - 1, w - 16, row_h - 2, 5);
@@ -732,7 +732,7 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
                       d->name[0] != '\0' ? d->name : "(no name)");
 
         if (hid) {
-            pax_draw_text(fb, COL_ACCENT, pax_font_sky_mono, 13, x + w - 210, row_y + 2, ble_kind_text(d->kind));
+            pax_draw_text(fb, COL_ACCENT, pax_font_sky_mono, 13, x + w - 210, row_y + 2, ble_hid_kind_text(d->kind));
         }
 
         // Signal strength: -100 dBm is nothing, -40 dBm is right next to it
@@ -747,11 +747,11 @@ static void draw_ble(float x, float y, float w, float h, ble_snapshot_t const* b
     }
 }
 
-bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, logtail_t const* log, bool everything) {
+bool screen_refresh_ble(ble_hid_snapshot_t const* ble, int selected, logtail_t const* log, bool everything) {
     static uint32_t drawn_generation = 0;
     static int      drawn_selected   = -1;
     static uint32_t drawn_log        = 0;
-    bool const      log_changed = ble->status == BLE_STATUS_CONNECTING && log->sequence != drawn_log;
+    bool const      log_changed = ble->status == BLE_HID_STATUS_CONNECTING && log->sequence != drawn_log;
     if (!everything && ble->generation == drawn_generation && selected == drawn_selected && !log_changed) {
         return false;
     }

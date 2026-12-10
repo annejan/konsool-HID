@@ -172,12 +172,12 @@ int main(void) {
     failed += check_partial(&buf, &mouse, "mouse");
 
     // The Bluetooth page while it scans: two HID devices and some others
-    static ble_snapshot_t ble = {.status = BLE_STATUS_SCANNING, .adverts = 1234, .count = 5};
-    ble.devices[0] = (ble_device_t){{0x11, 0x22, 0x33, 0x44, 0x55, 0xC6}, 1, "Xbox Wireless Controller", -52, BLE_KIND_GAMEPAD, 0};
-    ble.devices[1] = (ble_device_t){{0x01, 0x02, 0x03, 0x04, 0x05, 0xE1}, 1, "MX Keys", -67, BLE_KIND_KEYBOARD, 0};
-    ble.devices[2] = (ble_device_t){{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x4F}, 1, "", -60, BLE_KIND_OTHER, 0};
-    ble.devices[3] = (ble_device_t){{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}, 0, "[TV] Samsung 7 Series", -78, BLE_KIND_OTHER, 0};
-    ble.devices[4] = (ble_device_t){{0x99, 0x88, 0x77, 0x66, 0x55, 0x44}, 1, "", -95, BLE_KIND_OTHER, 0};
+    static ble_hid_snapshot_t ble = {.status = BLE_HID_STATUS_SCANNING, .adverts = 1234, .count = 5};
+    ble.devices[0] = (ble_hid_device_t){{0x11, 0x22, 0x33, 0x44, 0x55, 0xC6}, 1, "Xbox Wireless Controller", -52, BLE_HID_KIND_GAMEPAD, 0};
+    ble.devices[1] = (ble_hid_device_t){{0x01, 0x02, 0x03, 0x04, 0x05, 0xE1}, 1, "MX Keys", -67, BLE_HID_KIND_KEYBOARD, 0};
+    ble.devices[2] = (ble_hid_device_t){{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x4F}, 1, "", -60, BLE_HID_KIND_OTHER, 0};
+    ble.devices[3] = (ble_hid_device_t){{0x10, 0x20, 0x30, 0x40, 0x50, 0x60}, 0, "[TV] Samsung 7 Series", -78, BLE_HID_KIND_OTHER, 0};
+    ble.devices[4] = (ble_hid_device_t){{0x99, 0x88, 0x77, 0x66, 0x55, 0x44}, 1, "", -95, BLE_HID_KIND_OTHER, 0};
     screen_init(&buf, "Tanmatsu");
     static logtail_t log = {0};
     screen_refresh_ble(&ble, 1, &log, true);

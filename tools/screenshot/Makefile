@@ -7,9 +7,10 @@
 ROOT     = ../..
 PAX      = $(ROOT)/managed_components/robotman2412__pax-gfx
 HID_HOST = $(ROOT)/managed_components/badgeteam__hid-host
+BLE_HID  = $(ROOT)/managed_components/badgeteam__ble-hid-host
 BUILD    = build
 
-CFLAGS = -Wall -Wextra -g -I. -I$(ROOT)/main -I$(ROOT)/test_native -I$(HID_HOST)/include \
+CFLAGS = -Wall -Wextra -g -I. -I$(ROOT)/main -I$(ROOT)/test_native -I$(HID_HOST)/include -I$(BLE_HID)/include \
          -I$(PAX)/core/include -I$(PAX)/core/include/fonts -I$(BUILD)/pax/include
 
 PNGS = idle.png gamepad.png dualshock.png mouse.png bluetooth.png

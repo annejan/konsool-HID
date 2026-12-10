@@ -3,7 +3,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "badge_hid_host.h"
-#include "ble.h"
+#include "ble_hid_host.h"
 #include "logtail.h"
 #include "esp_timer.h"
 #include "screen.h"
@@ -134,6 +134,31 @@ void blit(void) {
     }
 }
 
+// Bluetooth devices go to the same parser as USB devices
+static void bt_connected(void* arg, ble_hid_peer_t const* peer, uint8_t const* report_map, size_t length) {
+    badge_hid_bt_connected(report_map, length, peer->vendor_id, peer->product_id, peer->name);
+}
+
+static void bt_input(void* arg, uint8_t const* report, size_t length) {
+    badge_hid_bt_report(report, (int)length);
+}
+
+static void bt_disconnected(void* arg) {
+    badge_hid_bt_disconnected();
+}
+
+static void bt_start(void) {
+    // Every step of connecting, for the end of the log the page shows while it connects
+    esp_log_level_set("NIMBLE_HIDH", ESP_LOG_DEBUG);
+    esp_log_level_set("ESP_HIDH", ESP_LOG_DEBUG);
+    ble_hid_config_t const config = {
+        .connected    = bt_connected,
+        .input        = bt_input,
+        .disconnected = bt_disconnected,
+    };
+    ble_hid_start(&config);
+}
+
 static char const* navigation_key_name(bsp_input_navigation_key_t key) {
     switch (key) {
         case BSP_INPUT_NAVIGATION_KEY_ESC:
@@ -222,9 +247,9 @@ static bool showing_ble = false;
 
 // The Bluetooth page: what it showed last, and the device picked on it. The pick is kept by
 // address, because the list sorts itself again with every advertisement.
-static ble_snapshot_t ble;  // Too big for the main task's stack
+static ble_hid_snapshot_t ble;  // Too big for the main task's stack
 static logtail_t      log_tail;
-static ble_status_t   ble_status_seen = BLE_STATUS_OFF;
+static ble_hid_status_t   ble_status_seen = BLE_HID_STATUS_OFF;
 static uint8_t        picked_addr[6];
 static bool           picked          = false;
 
@@ -261,9 +286,9 @@ static void refresh(bool everything) {
         if (!everything && now - last_drawn < 50 * 1000) {
             return;
         }
-        ble_get_snapshot(&ble);
+        ble_hid_get_snapshot(&ble);
         if (ble.status != ble_status_seen) {
-            bool const just_connected = ble.status == BLE_STATUS_CONNECTED;
+            bool const just_connected = ble.status == BLE_HID_STATUS_CONNECTED;
             ble_status_seen           = ble.status;
             if (just_connected) {
                 // Show what the device sends rather than the list it was picked from
@@ -273,7 +298,7 @@ static void refresh(bool everything) {
             }
         }
         logtail_get(&log_tail);
-        int const row = ble.status == BLE_STATUS_SCANNING ? picked_row() : -1;
+        int const row = ble.status == BLE_HID_STATUS_SCANNING ? picked_row() : -1;
         if (screen_refresh_ble(&ble, row, &log_tail, everything)) {
             blit();
             last_drawn = now;
@@ -402,9 +427,10 @@ void app_main(void) {
 
     ESP_ERROR_CHECK(badge_hid_init(input_event_queue));
 
-    // A Bluetooth device connected before: start the radio now, so it reconnects by itself
-    if (ble_autostart_wanted()) {
-        ble_start();
+    // A Bluetooth device was paired, in this app or another: start the radio now, so it
+    // connects by itself
+    if (ble_hid_paired()) {
+        bt_start();
     }
 
     ESP_LOGI(TAG, "Waiting for USB HID input on %s", device_name[0] != '\0' ? device_name : "this device");
@@ -455,7 +481,7 @@ void app_main(void) {
                         // The radio stays off until the Bluetooth page is first opened
                         showing_ble = !showing_ble;
                         if (showing_ble) {
-                            ble_start();
+                            bt_start();
                         }
                         refresh(true);
                     }
@@ -469,12 +495,12 @@ void app_main(void) {
                             pick_row(row + 1);
                             refresh(false);
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_RETURN && row >= 0) {
-                            ble_connect(&ble.devices[row]);
+                            ble_hid_connect(&ble.devices[row]);
                             refresh(true);
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_ESC) {
-                            ble_cancel();
+                            ble_hid_cancel();
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F5) {
-                            ble_forget();
+                            ble_hid_forget();
                         }
                     }
 

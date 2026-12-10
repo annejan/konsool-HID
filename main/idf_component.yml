@@ -5,4 +5,7 @@ dependencies:
   robotman2412/pax-gfx: ^2.2.2
   usb_host_hid: ^1.2.1
   badgeteam/hid-host: ^0.3.1
-  nicolaielectronics/tanmatsu-wifi: '=1.3.1'
+  # From GitHub until it is in the component registry
+  badgeteam/ble-hid-host:
+    git: https://github.com/badgeteam/esp32-component-ble-hid-host.git
+    version: main
