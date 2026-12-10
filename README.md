@@ -35,6 +35,61 @@ the axes, the hat switch and the buttons sit in a report and knows the quirks of
 nudge before they say anything. What is left in this project is `main/badge_hid_drivers.c`, which
 turns that into the named buttons and byte sized axes the rest of the firmware navigates by.
 
+## Bluetooth
+
+The Tanmatsu's ESP32-P4 has no radio. The ESP32-C6 next to it runs the Bluetooth LE controller,
+and the P4 talks to that controller over the ESP-Hosted SDIO link. NimBLE runs on the P4 as the
+host. The C6 supports only Bluetooth LE, so pads that need Bluetooth Classic (DualShock 4,
+DualSense, Switch Pro) cannot connect.
+
+Press F4 to open the Bluetooth page. Up and down select a device, Enter connects to it, and Esc
+gives up or hangs up. F5 forgets every pairing.
+
+After the first connect, the app starts Bluetooth by itself at every start, and it connects to a
+paired device as soon as it hears it: wake the pad and it comes back. After Esc it waits for the
+next connect by hand. After F5, Bluetooth stays off until F4 again. The app pairs, reads the HID report map and sends each report to the same
+parser as a USB device. Bonds stay in NVS. Tested with a Stadia pad in Bluetooth mode: all buttons
+and both sticks work.
+
+Limits:
+
+- Only gamepads. A Bluetooth keyboard or mouse goes to the gamepad parser.
+- Pairing uses LE Secure Connections, with NimBLE's crypto on mbedTLS. With the default,
+  TinyCrypt, the Stadia refused the pairing (DHKey Check Failed).
+- ESP-IDF 6.0.2's `esp_hid` cannot connect a BLE device over NimBLE. `components/esp_hid` is a
+  patched copy, see its `KONSOOL-HID.md`.
+
+### What Bluetooth costs
+
+The radio stays off until the Bluetooth page is first opened, or, once a device was connected,
+until the app starts. While it is off, Bluetooth costs only flash and static RAM. Compared with `main` before Bluetooth (05bec01):
+
+| | Without Bluetooth | With Bluetooth | Difference |
+|---|---|---|---|
+| `application.bin` | 571K, 9 AppFS pages | 1213K, 19 AppFS pages | +642K, more than twice the size |
+| Code in flash (`.text`) | 357K | 792K | +435K |
+| Constant data in flash (`.rodata`) | 118K | 321K | +203K |
+| Static internal RAM (`.bss`, `.data`, IRAM code) | 104K | 124K | +21K |
+
+Measured with `idf.py size` on the two builds. The Bluetooth build also contains:
+
+- the ESP-Hosted Wi-Fi API, which `tanmatsu-wifi` brings in and this app does not use;
+- mbedTLS for the pairing crypto, about 89K of it;
+- the debug log lines of `esp_hid`;
+- the log on the SD card.
+
+At run time, Bluetooth takes internal RAM from the heap, and no PSRAM. Free internal heap, from
+the app's log on the badge:
+
+| | Free internal heap | Taken |
+|---|---|---|
+| Before Bluetooth | 432K | |
+| Radio, ESP-Hosted and NimBLE up, scanning | 389K to 390K | 42K to 43K |
+| A Stadia pad connected | 384K to 387K | 3K to 6K more |
+
+So Bluetooth takes about 21K of static RAM and about 48K of heap, all internal RAM. Not measured
+yet: the CPU time of its tasks, and the battery drain of the powered C6.
+
 ## Requirements
 
 - ESP-IDF v6.0.2, which `make prepare` fetches into the project directory
@@ -64,8 +119,8 @@ on a PC for a few example states, to look at a change before you flash it:
 make -C tools/screenshot
 ```
 
-This writes `idle.png`, `gamepad.png`, `dualshock.png` and `mouse.png` in `tools/screenshot`. The
-tool uses pax-gfx from `managed_components`, so build the app once first.
+This writes `idle.png`, `gamepad.png`, `dualshock.png`, `mouse.png` and `bluetooth.png` in
+`tools/screenshot`. The tool uses pax-gfx from `managed_components`, so build the app once first.
 
 ## License
 

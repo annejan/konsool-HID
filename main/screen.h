@@ -9,6 +9,8 @@
 
 #include <stdbool.h>
 #include "badge_hid_host.h"
+#include "ble.h"
+#include "logtail.h"
 #include "pax_gfx.h"
 
 /// One line per kind of input event the BSP delivers, so a device that only speaks one of them
@@ -30,3 +32,8 @@ void screen_set_event(screen_event_t kind, char const* line);
 /// Repaint what changed since the last call, or everything. Returns whether anything was drawn,
 /// so the caller knows whether to send the frame to the panel.
 bool screen_refresh(badge_hid_state_t const* state, bool everything);
+
+/// Draw the Bluetooth page instead of the HID one, with row `selected` marked as the one Enter
+/// connects to (-1 for none). While it connects, the page shows the end of the log instead of
+/// the list. Returns whether anything was drawn.
+bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, logtail_t const* log, bool everything);

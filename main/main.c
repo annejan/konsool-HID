@@ -1,11 +1,17 @@
 #include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
 #include "badge_hid_host.h"
+#include "ble.h"
+#include "logtail.h"
+#include "esp_timer.h"
 #include "screen.h"
 #include "bsp/device.h"
 #include "bsp/display.h"
 #include "bsp/input.h"
 #include "bsp/power.h"
+#include "bsp/storage.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -117,19 +123,90 @@ static char const* navigation_key_name(bsp_input_navigation_key_t key) {
     }
 }
 
+static bool showing_ble = false;
+
+// The Bluetooth page: what it showed last, and the device picked on it. The pick is kept by
+// address, because the list sorts itself again with every advertisement.
+static ble_snapshot_t ble;  // Too big for the main task's stack
+static logtail_t      log_tail;
+static ble_status_t   ble_status_seen = BLE_STATUS_OFF;
+static uint8_t        picked_addr[6];
+static bool           picked          = false;
+
+/// Where the picked device is in the list now, or the first one when it is gone
+static int picked_row(void) {
+    if (ble.count == 0) {
+        return -1;
+    }
+    for (int i = 0; i < ble.count; i++) {
+        if (picked && memcmp(ble.devices[i].addr, picked_addr, 6) == 0) {
+            return i;
+        }
+    }
+    memcpy(picked_addr, ble.devices[0].addr, 6);
+    picked = true;
+    return 0;
+}
+
+static void pick_row(int row) {
+    if (row < 0 || row >= ble.count) {
+        return;
+    }
+    memcpy(picked_addr, ble.devices[row].addr, 6);
+    picked = true;
+}
 
 /// Repaint what changed, and send the frame only if something did
 static void refresh(bool everything) {
+    if (showing_ble) {
+        // A scan changes something with every advertisement it hears, many times a second: a
+        // redraw for each would take all the time there is
+        static int64_t        last_drawn = 0;
+        int64_t const now = esp_timer_get_time();
+        if (!everything && now - last_drawn < 50 * 1000) {
+            return;
+        }
+        ble_get_snapshot(&ble);
+        if (ble.status != ble_status_seen) {
+            bool const just_connected = ble.status == BLE_STATUS_CONNECTED;
+            ble_status_seen           = ble.status;
+            if (just_connected) {
+                // Show what the device sends rather than the list it was picked from
+                showing_ble = false;
+                refresh(true);
+                return;
+            }
+        }
+        logtail_get(&log_tail);
+        int const row = ble.status == BLE_STATUS_SCANNING ? picked_row() : -1;
+        if (screen_refresh_ble(&ble, row, &log_tail, everything)) {
+            blit();
+            last_drawn = now;
+        }
+        return;
+    }
+
     badge_hid_state_t state;
     badge_hid_get_state(&state);
+    int64_t const start = esp_timer_get_time();
     if (screen_refresh(&state, everything)) {
+        int64_t const drawn = esp_timer_get_time();
         blit();
+        int64_t const sent = esp_timer_get_time();
+        // To the log on the card: where the time of a slow frame goes
+        if (sent - start > 20 * 1000) {
+            ESP_LOGI(TAG, "Slow frame: %d ms drawing, %d ms sending", (int)((drawn - start) / 1000),
+                     (int)((sent - drawn) / 1000));
+        }
     }
 }
 
 void app_main(void) {
     // Start the GPIO interrupt service
     gpio_install_isr_service(0);
+
+    // The console goes quiet once USB runs as a host: keep the log for the screen
+    logtail_start();
 
     // Initialize the Non Volatile Storage service
     esp_err_t res = nvs_flash_init();
@@ -152,6 +229,12 @@ void app_main(void) {
 
     if (bsp_device_get_name(device_name, sizeof(device_name)) != ESP_OK) {
         device_name[0] = '\0';
+    }
+
+    // The log to the card too, when there is one: the console is gone once USB runs as a host
+    if (bsp_storage_mount(BSP_STORAGE_TYPE_SDCARD, "/sd") == ESP_OK) {
+        mkdir("/sd/usb-hid-host", 0777);
+        logtail_to_file("/sd/usb-hid-host/log.txt");
     }
 
     // Get display parameters and rotation
@@ -211,6 +294,11 @@ void app_main(void) {
 
     ESP_ERROR_CHECK(badge_hid_init(input_event_queue));
 
+    // A Bluetooth device connected before: start the radio now, so it reconnects by itself
+    if (ble_autostart_wanted()) {
+        ble_start();
+    }
+
     ESP_LOGI(TAG, "Waiting for USB HID input on %s", device_name[0] != '\0' ? device_name : "this device");
 
     while (1) {
@@ -219,7 +307,7 @@ void app_main(void) {
 
         // Sticks and mouse movement do not turn into BSP events, so the queue is polled rather
         // than waited on and the reports are picked up in between
-        if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(40)) == pdTRUE) {
+        if (xQueueReceive(input_event_queue, &event, pdMS_TO_TICKS(10)) == pdTRUE) {
             switch (event.type) {
                 case INPUT_EVENT_TYPE_KEYBOARD: {
                     if (event.args_keyboard.ascii == '\b' || event.args_keyboard.ascii == '\t') {
@@ -254,6 +342,32 @@ void app_main(void) {
                     if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F3) {
                         bsp_display_set_backlight_brightness(100);
                         bsp_input_set_backlight_brightness(100);
+                    }
+                    if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F4 && event.args_navigation.state) {
+                        // The radio stays off until the Bluetooth page is first opened
+                        showing_ble = !showing_ble;
+                        if (showing_ble) {
+                            ble_start();
+                        }
+                        refresh(true);
+                    }
+                    if (showing_ble && event.args_navigation.state) {
+                        // The list as it was last drawn, so a key acts on what is on screen
+                        int const row = picked_row();
+                        if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_UP) {
+                            pick_row(row - 1);
+                            refresh(false);
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_DOWN) {
+                            pick_row(row + 1);
+                            refresh(false);
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_RETURN && row >= 0) {
+                            ble_connect(&ble.devices[row]);
+                            refresh(true);
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_ESC) {
+                            ble_cancel();
+                        } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F5) {
+                            ble_forget();
+                        }
                     }
 
                     snprintf(line, sizeof(line),

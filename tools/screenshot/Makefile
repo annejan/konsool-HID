@@ -1,4 +1,4 @@
-# Renders the badge's screen on a PC, into idle.png, gamepad.png, dualshock.png and mouse.png
+# Renders the badge's screen on a PC, into idle.png, gamepad.png, dualshock.png, mouse.png and bluetooth.png
 #
 #     make -C tools/screenshot
 #
@@ -12,7 +12,7 @@ BUILD    = build
 CFLAGS = -Wall -Wextra -g -I. -I$(ROOT)/main -I$(ROOT)/test_native -I$(HID_HOST)/include \
          -I$(PAX)/core/include -I$(PAX)/core/include/fonts -I$(BUILD)/pax/include
 
-PNGS = idle.png gamepad.png dualshock.png mouse.png
+PNGS = idle.png gamepad.png dualshock.png mouse.png bluetooth.png
 
 all: $(PNGS)
 
