@@ -13,6 +13,7 @@
 #include <string.h>
 #include "badge_hid_drivers.h"
 #include "bsp/input.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "esp_log_level.h"
 #include "usb/hid.h"
@@ -31,8 +32,133 @@ static const mouse_driver_t* active_mouse_driver = NULL;
 // screen or runs the game. A short spinlock guards it: a retry loop on a sequence number can spin
 // forever when the reader outranks a writer that was preempted mid-update on the same core.
 // `sequence` is still bumped on every write, so a reader can tell that something changed.
-static volatile badge_hid_state_t hid_state      = {0};
+static volatile badge_hid_state_t hid_state      = {.latest_gamepad = -1, .latest_mouse = -1, .latest = -1};
 static portMUX_TYPE               hid_state_lock = portMUX_INITIALIZER_UNLOCKED;
+
+// What each device needs that a reader of the state does not: how to read its reports, and what
+// it held down last. Same index as hid_state.devices. `used` and `usb` are under the lock; the
+// rest belongs to the one task that reads the device's reports.
+typedef struct {
+    bool                     used;
+    bool                     bluetooth;
+    uint8_t                  bt_slot;
+    hid_host_device_handle_t usb;
+    hid_decoder_t            decoder;
+    uint32_t                 previous_buttons;
+    int64_t                  last_report_us;
+} device_private_t;
+
+static device_private_t devices[BADGE_HID_MAX_DEVICES];
+
+/// Take a free entry for a device that is connecting. -1 when all are taken.
+static int device_add(bool bluetooth, uint8_t bt_slot, hid_host_device_handle_t usb) {
+    int index = -1;
+    taskENTER_CRITICAL(&hid_state_lock);
+    for (int i = 0; i < BADGE_HID_MAX_DEVICES && index < 0; i++) {
+        if (!devices[i].used) {
+            index = i;
+        }
+    }
+    if (index >= 0) {
+        device_private_t* d = &devices[index];
+        d->used             = true;
+        d->bluetooth        = bluetooth;
+        d->bt_slot          = bt_slot;
+        d->usb              = usb;
+        d->previous_buttons = 0;
+        d->last_report_us   = 0;
+        memset((void*)&hid_state.devices[index], 0, sizeof(hid_state.devices[index]));
+    }
+    taskEXIT_CRITICAL(&hid_state_lock);
+    if (index < 0) {
+        ESP_LOGW(TAG, "More than %d devices, ignoring this one", BADGE_HID_MAX_DEVICES);
+    }
+    return index;
+}
+
+static int device_by_usb(hid_host_device_handle_t usb) {
+    int index = -1;
+    taskENTER_CRITICAL(&hid_state_lock);
+    for (int i = 0; i < BADGE_HID_MAX_DEVICES && index < 0; i++) {
+        if (devices[i].used && !devices[i].bluetooth && devices[i].usb == usb) {
+            index = i;
+        }
+    }
+    taskEXIT_CRITICAL(&hid_state_lock);
+    return index;
+}
+
+static int device_by_bt_slot(uint8_t slot) {
+    int index = -1;
+    taskENTER_CRITICAL(&hid_state_lock);
+    for (int i = 0; i < BADGE_HID_MAX_DEVICES && index < 0; i++) {
+        if (devices[i].used && devices[i].bluetooth && devices[i].bt_slot == slot) {
+            index = i;
+        }
+    }
+    taskEXIT_CRITICAL(&hid_state_lock);
+    return index;
+}
+
+/// The device is set up: show it
+static void device_publish(int index, badge_hid_kind_t kind, uint16_t vid, uint16_t pid, char const* protocol,
+                           char const* manufacturer, char const* product) {
+    taskENTER_CRITICAL(&hid_state_lock);
+    badge_hid_device_t* d = (badge_hid_device_t*)&hid_state.devices[index];
+    d->connected          = true;
+    d->bluetooth          = devices[index].bluetooth;
+    d->bt_slot            = devices[index].bt_slot;
+    d->kind               = kind;
+    d->vid                = vid;
+    d->pid                = pid;
+    strlcpy(d->protocol, protocol, sizeof(d->protocol));
+    strlcpy(d->manufacturer, manufacturer, sizeof(d->manufacturer));
+    strlcpy(d->product, product, sizeof(d->product));
+    d->gamepad.lx = d->gamepad.ly = d->gamepad.rx = d->gamepad.ry = 128;
+    hid_state.sequence++;
+    taskEXIT_CRITICAL(&hid_state_lock);
+}
+
+/// Note one report: how many, how far apart, and its first bytes. Makes it the latest device.
+static void device_note_report(int index, const uint8_t* data, int length) {
+    int64_t const now  = esp_timer_get_time();
+    int64_t const last = devices[index].last_report_us;
+    devices[index].last_report_us = now;
+
+    taskENTER_CRITICAL(&hid_state_lock);
+    badge_hid_device_t* d = (badge_hid_device_t*)&hid_state.devices[index];
+    d->reports++;
+    d->interval_us = last != 0 ? (uint32_t)(now - last) : 0;
+    d->raw_length  = (uint8_t)(length < BADGE_HID_RAW_LENGTH ? length : BADGE_HID_RAW_LENGTH);
+    memcpy(d->raw, data, d->raw_length);
+    hid_state.latest = (int8_t)index;
+    hid_state.sequence++;
+    taskEXIT_CRITICAL(&hid_state_lock);
+}
+
+static void emit_button_changes(uint32_t* previous, uint32_t now);
+
+/// The device is gone: let go of what it held, and free its entry
+static void device_remove(int index) {
+    // A pad unplugged mid press never sends the report that would have released the button, so
+    // the release is sent here instead. Without it a game keeps running right into a wall.
+    emit_button_changes(&devices[index].previous_buttons, 0);
+
+    taskENTER_CRITICAL(&hid_state_lock);
+    devices[index].used = false;
+    memset((void*)&hid_state.devices[index], 0, sizeof(hid_state.devices[index]));
+    if (hid_state.latest_gamepad == index) {
+        hid_state.latest_gamepad = -1;
+    }
+    if (hid_state.latest_mouse == index) {
+        hid_state.latest_mouse = -1;
+    }
+    if (hid_state.latest == index) {
+        hid_state.latest = -1;
+    }
+    hid_state.sequence++;
+    taskEXIT_CRITICAL(&hid_state_lock);
+}
 
 void badge_hid_get_state(badge_hid_state_t* out) {
     if (out == NULL) {
@@ -120,22 +246,28 @@ static const char* hid_proto_name_str[] = {"NONE", "KEYBOARD", "MOUSE"};
  * @param[in] data    Pointer to input report data buffer
  * @param[in] length  Length of input report data buffer
  */
-static void hid_host_mouse_report_callback(const uint8_t* const data, const int length) {
+static void hid_host_mouse_report_callback(int index, const uint8_t* const data, const int length) {
     if (length < sizeof(hid_mouse_input_report_boot_t)) {
         ESP_LOGW(TAG, "Mouse report too short (%i)", length);
         return;
     }
 
-    mouse_report_t mouse_report = handle_mouse_event(data, length);
+    mouse_report_t mouse_report = hid_decoder_mouse(&devices[index].decoder, data, length);
 
     taskENTER_CRITICAL(&hid_state_lock);
+    badge_hid_device_t* d   = (badge_hid_device_t*)&hid_state.devices[index];
     hid_state.sequence++;
-    hid_state.mouse_seen    = true;
-    hid_state.mouse         = mouse_report;
-    hid_state.mouse_x      += mouse_report.x_displacement;
-    hid_state.mouse_y      += mouse_report.y_displacement;
-    hid_state.mouse_tilt   += mouse_report.tilt;
-    hid_state.mouse_scroll += mouse_report.scroll;
+    hid_state.latest_mouse  = (int8_t)index;
+    d->mouse_seen           = true;
+    d->mouse                = mouse_report;
+    d->mouse_x             += mouse_report.x_displacement;
+    d->mouse_y             += mouse_report.y_displacement;
+    d->mouse_tilt          += mouse_report.tilt;
+    d->mouse_scroll        += mouse_report.scroll;
+    int const mouse_x       = d->mouse_x;
+    int const mouse_y       = d->mouse_y;
+    int const mouse_tilt    = d->mouse_tilt;
+    int const mouse_scroll  = d->mouse_scroll;
     taskEXIT_CRITICAL(&hid_state_lock);
 
     if (mouse_report.x_displacement > 100) {
@@ -163,9 +295,9 @@ static void hid_host_mouse_report_callback(const uint8_t* const data, const int 
         send_navigation_event(BSP_INPUT_NAVIGATION_KEY_GAMEPAD_B, 1, 0);
     }
 
-    ESP_LOGD(TAG, "Mouse X: %06d\tY: %06d\t|%c|%c|%c| Scroll: %03d Tilt: %03d", hid_state.mouse_x, hid_state.mouse_y,
+    ESP_LOGD(TAG, "Mouse X: %06d\tY: %06d\t|%c|%c|%c| Scroll: %03d Tilt: %03d", mouse_x, mouse_y,
              (mouse_report.buttons.button1 ? 'o' : ' '), (mouse_report.buttons.button3 ? 'o' : ' '),
-             (mouse_report.buttons.button2 ? 'o' : ' '), hid_state.mouse_tilt, hid_state.mouse_scroll);
+             (mouse_report.buttons.button2 ? 'o' : ' '), mouse_tilt, mouse_scroll);
 }
 
 static void print_gamepad_report(const gamepad_report_t* rpt, int length) {
@@ -197,17 +329,17 @@ static void print_gamepad_report(const gamepad_report_t* rpt, int length) {
     ESP_LOGD(TAG, "%s", line2);
 }
 
-// What the gamepad reported last, so a report can be turned into presses and releases. A report
-// says which buttons are down, not which ones changed: holding a button repeats the same report,
-// and letting go sends one with the bit clear and nothing else. Navigating a menu only ever needed
-// the press, but a game needs the release just as much, so the difference is what gets sent on.
-static uint32_t previous_buttons = 0;
+// Each device keeps what it reported last, in previous_buttons, so a report can be turned into
+// presses and releases. A report says which buttons are down, not which ones changed: holding a
+// button repeats the same report, and letting go sends one with the bit clear and nothing else.
+// Navigating a menu only ever needed the press, but a game needs the release just as much, so
+// the difference is what gets sent on.
 
 /// @brief Send a press for every button that went down and a release for every one that came up
 ///
 /// The stick, the hat switch and a d-pad hiding in the buttons all arrive as the same four
 /// directions, so which of them a pad has does not matter here.
-static void emit_button_changes(uint32_t now) {
+static void emit_button_changes(uint32_t* previous, uint32_t now) {
     // Asking the struct where a button sits rather than writing the bit number down, so that
     // reordering the bitfield cannot quietly remap the buttons.
 #define BTN_MASK(name) (((gamepad_report_t){.buttons = {.name = 1}}).buttons.val)
@@ -228,22 +360,14 @@ static void emit_button_changes(uint32_t now) {
     };
 #undef BTN_MASK
 
-    uint32_t changed = now ^ previous_buttons;
-    previous_buttons = now;
+    uint32_t changed = now ^ *previous;
+    *previous        = now;
 
     for (size_t i = 0; i < sizeof(nav_buttons) / sizeof(nav_buttons[0]); i++) {
         if (changed & nav_buttons[i].mask) {
             send_navigation_event(nav_buttons[i].key, (now & nav_buttons[i].mask) != 0, 0);
         }
     }
-}
-
-/// @brief Let go of everything that was still held
-///
-/// A pad unplugged mid press never sends the report that would have released the button, so the
-/// release is sent here instead. Without it a game keeps running right into a wall forever.
-static void release_held_buttons(void) {
-    emit_button_changes(0);
 }
 
 /**
@@ -254,9 +378,9 @@ static void release_held_buttons(void) {
  * @param[in] data    Pointer to input report data buffer
  * @param[in] length  Length of input report data buffer
  */
-static void hid_host_generic_report_callback(const uint8_t* const data, const int length) {
-    ESP_LOGI(TAG, "Received generic report (%d bytes)", length);
-    gamepad_report_t rpt = handle_gamepad_event(data, length);
+static void hid_host_generic_report_callback(int index, const uint8_t* const data, const int length) {
+    ESP_LOGD(TAG, "Received generic report (%d bytes)", length);
+    gamepad_report_t rpt = hid_decoder_gamepad(&devices[index].decoder, data, length);
     if (!rpt.valid) {
         // Not a gamepad input report (media keys, battery, vendor data, ...): keep the last good
         // state and do not release held buttons over it.
@@ -265,11 +389,12 @@ static void hid_host_generic_report_callback(const uint8_t* const data, const in
 
     taskENTER_CRITICAL(&hid_state_lock);
     hid_state.sequence++;
-    hid_state.gamepad_seen = true;
-    hid_state.gamepad      = rpt;
+    hid_state.latest_gamepad                = (int8_t)index;
+    hid_state.devices[index].gamepad_seen   = true;
+    hid_state.devices[index].gamepad        = rpt;
     taskEXIT_CRITICAL(&hid_state_lock);
 
-    emit_button_changes(rpt.buttons.val);
+    emit_button_changes(&devices[index].previous_buttons, rpt.buttons.val);
 
     print_gamepad_report(&rpt, length);
 }
@@ -584,45 +709,36 @@ static void hid_host_interface_callback(hid_host_device_handle_t         hid_dev
     hid_host_dev_params_t dev_params;
     ESP_ERROR_CHECK(hid_host_device_get_params(hid_device_handle, &dev_params));
 
+    int const index = device_by_usb(hid_device_handle);
+
     switch (event) {
         case HID_HOST_INTERFACE_EVENT_INPUT_REPORT:
             ESP_LOGD(TAG, "HID Device, protocol '%s' INPUT_REPORT", hid_proto_name_str[dev_params.proto]);
             ESP_ERROR_CHECK(hid_host_device_get_raw_input_report_data(hid_device_handle, data, 64, &data_length));
-
-            // print_report_descriptor(hid_device_handle);
+            if (index < 0 || !hid_state.devices[index].connected) {
+                break;  // One too many (see device_add()), or still being set up on the other task
+            }
+            device_note_report(index, data, (int)data_length);
 
             if (HID_SUBCLASS_BOOT_INTERFACE == dev_params.sub_class) {
                 if (HID_PROTOCOL_KEYBOARD == dev_params.proto) {
                     hid_host_keyboard_report_callback(data, data_length);
                 } else if (HID_PROTOCOL_MOUSE == dev_params.proto) {
-                    hid_host_mouse_report_callback(data, data_length);
+                    hid_host_mouse_report_callback(index, data, data_length);
                 }
             } else {
-                hid_host_generic_report_callback(data, data_length);
+                hid_host_generic_report_callback(index, data, data_length);
             }
 
             break;
         case HID_HOST_INTERFACE_EVENT_DISCONNECTED:
             ESP_LOGI(TAG, "HID Device, protocol '%s' DISCONNECTED", hid_proto_name_str[dev_params.proto]);
             ESP_ERROR_CHECK(hid_host_device_close(hid_device_handle));
-            release_held_buttons();
-            taskENTER_CRITICAL(&hid_state_lock);
-            hid_state.sequence++;
-            hid_state.device_connected = false;
-            if (HID_SUBCLASS_BOOT_INTERFACE != dev_params.sub_class) {
-                // The pad is gone: forget its last report, so a keyboard that connects later does
-                // not bring a stale stick position back to life.
-                hid_state.gamepad_seen = false;
-                memset((void*)&hid_state.gamepad, 0, sizeof(hid_state.gamepad));
-                hid_state.gamepad.lx = hid_state.gamepad.ly = 128;
-                hid_state.gamepad.rx = hid_state.gamepad.ry = 128;
-            } else if (HID_PROTOCOL_MOUSE == dev_params.proto) {
-                // The mouse is gone, and it sends no report for the buttons that were down:
-                // let go of them here, or a reader of the state sees them down for ever. The
-                // distance it travelled stays, a reader counts on from there.
-                memset((void*)&hid_state.mouse, 0, sizeof(hid_state.mouse));
+            if (index >= 0) {
+                // Also lets go of the mouse buttons that were down: a mouse sends no report for
+                // them when it is unplugged
+                device_remove(index);
             }
-            taskEXIT_CRITICAL(&hid_state_lock);
             break;
         case HID_HOST_INTERFACE_EVENT_TRANSFER_ERROR:
             ESP_LOGI(TAG, "HID Device, protocol '%s' TRANSFER_ERROR", hid_proto_name_str[dev_params.proto]);
@@ -643,43 +759,32 @@ static void utf16le_to_ascii(char* dest, const wchar_t* src, size_t max_len) {
     dest[i] = '\0';
 }
 
-/// Forget the pad and let go of its buttons, after it went away. Its last report stays otherwise,
-/// and a stale stick position would come back to life with the next device.
-static void forget_gamepad(void) {
-    release_held_buttons();
-    taskENTER_CRITICAL(&hid_state_lock);
-    hid_state.sequence++;
-    hid_state.device_connected = false;
-    hid_state.gamepad_seen     = false;
-    memset((void*)&hid_state.gamepad, 0, sizeof(hid_state.gamepad));
-    hid_state.gamepad.lx = hid_state.gamepad.ly = 128;
-    hid_state.gamepad.rx = hid_state.gamepad.ry = 128;
-    taskEXIT_CRITICAL(&hid_state_lock);
+void badge_hid_bt_connected(uint8_t slot, const uint8_t* desc, size_t desc_len, uint16_t vid, uint16_t pid,
+                            const char* name) {
+    ESP_LOGI(TAG, "Bluetooth device %04X:%04X %s connected in slot %u", vid, pid, name, slot);
+    int const index = device_add(true, slot, NULL);
+    if (index < 0) {
+        return;
+    }
+    hid_decoder_open(&devices[index].decoder, desc, (int)desc_len, HID_PROTOCOL_NONE, vid, pid);
+    device_publish(index, BADGE_HID_KIND_GAMEPAD, vid, pid, "bluetooth", "", name != NULL ? name : "");
 }
 
-void badge_hid_bt_connected(const uint8_t* desc, size_t desc_len, uint16_t vid, uint16_t pid, const char* name) {
-    ESP_LOGI(TAG, "Bluetooth device %04X:%04X %s connected", vid, pid, name);
-
-    taskENTER_CRITICAL(&hid_state_lock);
-    hid_state.sequence++;
-    hid_state.device_connected = true;
-    hid_state.vid              = vid;
-    hid_state.pid              = pid;
-    strlcpy((char*)hid_state.protocol, "bluetooth", sizeof(hid_state.protocol));
-    strlcpy((char*)hid_state.manufacturer, "", sizeof(hid_state.manufacturer));
-    strlcpy((char*)hid_state.product, name != NULL ? name : "", sizeof(hid_state.product));
-    taskEXIT_CRITICAL(&hid_state_lock);
-
-    decode_descriptor_register_driver(desc, (int)desc_len, HID_PROTOCOL_NONE, vid, pid);
+void badge_hid_bt_report(uint8_t slot, const uint8_t* data, int length) {
+    int const index = device_by_bt_slot(slot);
+    if (index < 0) {
+        return;
+    }
+    device_note_report(index, data, length);
+    hid_host_generic_report_callback(index, data, length);
 }
 
-void badge_hid_bt_report(const uint8_t* data, int length) {
-    hid_host_generic_report_callback(data, length);
-}
-
-void badge_hid_bt_disconnected(void) {
-    ESP_LOGI(TAG, "Bluetooth device disconnected");
-    forget_gamepad();
+void badge_hid_bt_disconnected(uint8_t slot) {
+    ESP_LOGI(TAG, "Bluetooth device in slot %u disconnected", slot);
+    int const index = device_by_bt_slot(slot);
+    if (index >= 0) {
+        device_remove(index);
+    }
 }
 
 void badge_hid_register_mouse_driver(const mouse_driver_t* driver) {
@@ -730,25 +835,30 @@ static void hid_host_device_event(hid_host_device_handle_t hid_device_handle, co
             ESP_LOGI(TAG, "VID:PID %04X:%04X\tManufacturer: %s\tProduct: %s", info.VID, info.PID, manufacturer,
                      product);
 
-            taskENTER_CRITICAL(&hid_state_lock);
-            hid_state.sequence++;
-            hid_state.device_connected = true;
-            hid_state.vid              = info.VID;
-            hid_state.pid              = info.PID;
-            strlcpy((char*)hid_state.protocol, hid_proto_name_str[dev_params.proto], sizeof(hid_state.protocol));
-            strlcpy((char*)hid_state.manufacturer, manufacturer, sizeof(hid_state.manufacturer));
-            strlcpy((char*)hid_state.product, product, sizeof(hid_state.product));
-            taskEXIT_CRITICAL(&hid_state_lock);
+            int const index = device_add(false, 0, hid_device_handle);
+            if (index < 0) {
+                break;
+            }
 
             size_t         desc_len = 0;
             const uint8_t* desc     = hid_host_get_report_descriptor(hid_device_handle, &desc_len);
 
-            ESP_ERROR_CHECK(decode_descriptor_register_driver(desc, desc_len, dev_params.proto, info.VID, info.PID));
+            ESP_ERROR_CHECK(
+                hid_decoder_open(&devices[index].decoder, desc, desc_len, dev_params.proto, info.VID, info.PID));
+
+            badge_hid_kind_t kind = BADGE_HID_KIND_GAMEPAD;
+            if (HID_SUBCLASS_BOOT_INTERFACE == dev_params.sub_class && HID_PROTOCOL_KEYBOARD == dev_params.proto) {
+                kind = BADGE_HID_KIND_KEYBOARD;
+            } else if (HID_SUBCLASS_BOOT_INTERFACE == dev_params.sub_class && HID_PROTOCOL_MOUSE == dev_params.proto) {
+                kind = BADGE_HID_KIND_MOUSE;
+            }
+            device_publish(index, kind, info.VID, info.PID, hid_proto_name_str[dev_params.proto], manufacturer,
+                           product);
 
             // Some gamepads enumerate, hand out a report descriptor and then say nothing at all
             // until they are asked to start reporting. The hid-host component knows which ones
             // and what to send; sending it is up to us, since we hold the USB handle.
-            const hid_gamepad_quirk_t* quirk = badge_hid_gamepad_quirk();
+            const hid_gamepad_quirk_t* quirk = hid_decoder_quirk(&devices[index].decoder);
             if (quirk != NULL && quirk->enable_report != NULL) {
                 uint8_t enable[8]  = {0};
                 size_t  enable_len = quirk->enable_report_length;

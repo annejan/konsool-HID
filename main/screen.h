@@ -9,7 +9,7 @@
 
 #include <stdbool.h>
 #include "badge_hid_host.h"
-#include "ble.h"
+#include "ble_hid_host.h"
 #include "logtail.h"
 #include "pax_gfx.h"
 
@@ -36,4 +36,4 @@ bool screen_refresh(badge_hid_state_t const* state, bool everything);
 /// Draw the Bluetooth page instead of the HID one, with row `selected` marked as the one Enter
 /// connects to (-1 for none). While it connects, the page shows the end of the log instead of
 /// the list. Returns whether anything was drawn.
-bool screen_refresh_ble(ble_snapshot_t const* ble, int selected, logtail_t const* log, bool everything);
+bool screen_refresh_ble(ble_hid_snapshot_t const* ble, int selected, logtail_t const* log, bool everything);

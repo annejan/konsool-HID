@@ -66,29 +66,61 @@ typedef struct {
     mouse_report_t (*parse)(const uint8_t* data, int length);
 } mouse_driver_t;
 
-/// @brief The latest of what the connected devices reported
+/// What a device turned out to be, from how it connected and its report descriptor
+typedef enum {
+    BADGE_HID_KIND_KEYBOARD,
+    BADGE_HID_KIND_MOUSE,
+    BADGE_HID_KIND_GAMEPAD,  ///< Anything that is not a boot keyboard or mouse goes here
+} badge_hid_kind_t;
+
+/// How many devices are kept track of at once, USB interfaces and Bluetooth devices together
+#define BADGE_HID_MAX_DEVICES 6
+
+/// Bytes of the last report kept, for showing what a device sends
+#define BADGE_HID_RAW_LENGTH 20
+
+/// @brief One connected device, and the latest of what it reported
 ///
 /// The events the BSP carries say which button was pressed, not where a stick is standing or how
 /// far a mouse has travelled, so a display that wants to show that reads it from here.
 typedef struct {
-    uint32_t sequence;  ///< Bumped on every report, so a reader can tell that something changed
+    bool             connected;  ///< False for a free entry: ignore the rest
+    bool             bluetooth;  ///< Over Bluetooth rather than USB
+    uint8_t          bt_slot;    ///< The Bluetooth slot, which is also the player, when bluetooth
+    badge_hid_kind_t kind;
+    uint16_t         vid;
+    uint16_t         pid;
+    char             protocol[16];  ///< "KEYBOARD", "MOUSE", "NONE" or "bluetooth"
+    char             manufacturer[32];
+    char             product[32];
 
-    bool     device_connected;
-    uint16_t vid;
-    uint16_t pid;
-    char     protocol[16];  ///< "keyboard", "mouse" or what the device calls itself otherwise
-    char     manufacturer[32];
-    char     product[32];
+    uint32_t reports;      ///< Reports received since it connected
+    uint32_t interval_us;  ///< Between the last two reports
+    uint8_t  raw[BADGE_HID_RAW_LENGTH];  ///< The start of the last report, as it came
+    uint8_t  raw_length;
 
     bool             gamepad_seen;
     gamepad_report_t gamepad;
 
     bool           mouse_seen;
     mouse_report_t mouse;
-    int            mouse_x;  ///< Travelled since start, in whatever the mouse counts in
+    int            mouse_x;  ///< Travelled since it connected, in whatever the mouse counts in
     int            mouse_y;
     int            mouse_scroll;
     int            mouse_tilt;
+} badge_hid_device_t;
+
+/// @brief Every connected device
+typedef struct {
+    uint32_t sequence;  ///< Bumped on every change, so a reader can tell that something changed
+
+    /// The pad, mouse and device that reported last, as an index into devices, -1 for none: one
+    /// screen can then follow whichever is in use
+    int8_t latest_gamepad;
+    int8_t latest_mouse;
+    int8_t latest;
+
+    badge_hid_device_t devices[BADGE_HID_MAX_DEVICES];
 } badge_hid_state_t;
 
 /// @brief Copy out the latest state
@@ -97,17 +129,18 @@ void badge_hid_get_state(badge_hid_state_t* out);
 esp_err_t badge_hid_init(QueueHandle_t event_queue);
 esp_err_t badge_hid_deinit(void);
 
-/// @brief A Bluetooth HID device connected: read its reports the way a USB one is read
+/// @brief A Bluetooth HID device connected in slot `slot`: read its reports the way a USB one is
 ///
 /// Only gamepads for now: the report map goes to the gamepad parser, as for a USB device that
-/// is not a boot keyboard or mouse. Called by ble.c.
-void badge_hid_bt_connected(const uint8_t* desc, size_t desc_len, uint16_t vid, uint16_t pid, const char* name);
+/// is not a boot keyboard or mouse.
+void badge_hid_bt_connected(uint8_t slot, const uint8_t* desc, size_t desc_len, uint16_t vid, uint16_t pid,
+                            const char* name);
 
-/// @brief One input report from the Bluetooth device, with its report ID in front when it has one
-void badge_hid_bt_report(const uint8_t* data, int length);
+/// @brief One input report from a Bluetooth device, with its report ID in front when it has one
+void badge_hid_bt_report(uint8_t slot, const uint8_t* data, int length);
 
-/// @brief The Bluetooth device went away
-void badge_hid_bt_disconnected(void);
+/// @brief A Bluetooth device went away
+void badge_hid_bt_disconnected(uint8_t slot);
 
 void badge_hid_register_mouse_driver(const mouse_driver_t* driver);
 void badge_hid_unregister_mouse_driver(void);

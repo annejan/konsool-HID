@@ -4,19 +4,16 @@ idf_component_register(
 		"badge_hid_drivers.c"
 		"main.c"
 		"screen.c"
-		"ble.c"
 		"logtail.c"
 	PRIV_REQUIRES
 		esp_lcd
+		esp_driver_ppa
 		fatfs
 		nvs_flash
 		badge-bsp
 		usb
-		bt
-		esp_hid
 		esp_timer
-		tanmatsu-wifi
-		esp-hosted-tanmatsu
+		ble-hid-host
 	INCLUDE_DIRS
 		"."
 )

@@ -108,9 +108,8 @@ gamepad_numbering_t gamepad_numbering(const hid_gamepad_t* gamepad, uint16_t vid
 /// Mouse buttons that fit in mouse_report_t
 #define MOUSE_BUTTONS 8
 
-static hid_layout_t  mouse_layout = {0};
-static hid_gamepad_t        gamepad           = {0};
-static gamepad_numbering_t gamepad_numbered = GAMEPAD_NUMBERING_STANDARD;
+// The decoder of the functions without one
+static hid_decoder_t shared = {0};
 
 /// @brief Read an axis as a byte with 128 in the middle, whatever range the device reports in
 ///
@@ -256,15 +255,27 @@ gamepad_report_t parse_gamepad_report(const uint8_t* const data, const int lengt
 }
 
 mouse_report_t handle_mouse_event(const uint8_t* const data, const int length) {
-    return parse_mouse_report(data, length, &mouse_layout);
+    return hid_decoder_mouse(&shared, data, length);
 }
 
 gamepad_report_t handle_gamepad_event(const uint8_t* const data, const int length) {
-    return parse_gamepad_report(data, length, &gamepad, gamepad_numbered);
+    return hid_decoder_gamepad(&shared, data, length);
 }
 
 const hid_gamepad_quirk_t* badge_hid_gamepad_quirk(void) {
-    return hid_gamepad_is_open(&gamepad) ? gamepad.quirk : NULL;
+    return hid_decoder_quirk(&shared);
+}
+
+mouse_report_t hid_decoder_mouse(const hid_decoder_t* decoder, const uint8_t* data, int length) {
+    return parse_mouse_report(data, length, &decoder->mouse_layout);
+}
+
+gamepad_report_t hid_decoder_gamepad(const hid_decoder_t* decoder, const uint8_t* data, int length) {
+    return parse_gamepad_report(data, length, &decoder->gamepad, decoder->numbering);
+}
+
+const hid_gamepad_quirk_t* hid_decoder_quirk(const hid_decoder_t* decoder) {
+    return hid_gamepad_is_open(&decoder->gamepad) ? decoder->gamepad.quirk : NULL;
 }
 
 /// @brief Say where the controls of a mouse were found, for the log
@@ -283,6 +294,14 @@ static void log_mouse_layout(const hid_layout_t* layout) {
 
 esp_err_t decode_descriptor_register_driver(const uint8_t* const desc, const int desc_len, const uint8_t proto,
                                             const uint16_t vid, const uint16_t pid) {
+    return hid_decoder_open(&shared, desc, desc_len, proto, vid, pid);
+}
+
+esp_err_t hid_decoder_open(hid_decoder_t* decoder, const uint8_t* desc, int desc_len, uint8_t proto, uint16_t vid,
+                           uint16_t pid) {
+    memset(decoder, 0, sizeof(*decoder));
+    decoder->proto = proto;
+
     if (HID_PROTOCOL_KEYBOARD == proto) {
         ESP_LOGI(TAG, "Keyboard uses generic (boot) driver");
         return ESP_OK;
@@ -291,8 +310,8 @@ esp_err_t decode_descriptor_register_driver(const uint8_t* const desc, const int
     if (HID_PROTOCOL_MOUSE == proto) {
         ESP_LOGI(TAG, "Mouse driver analysing");
         ESP_LOG_BUFFER_HEX(TAG, desc, desc_len);
-        if (hid_layout_parse(desc, (size_t)desc_len, &mouse_layout)) {
-            log_mouse_layout(&mouse_layout);
+        if (hid_layout_parse(desc, (size_t)desc_len, &decoder->mouse_layout)) {
+            log_mouse_layout(&decoder->mouse_layout);
         } else {
             ESP_LOGW(TAG, "Could not parse mouse layout");
         }
@@ -301,14 +320,14 @@ esp_err_t decode_descriptor_register_driver(const uint8_t* const desc, const int
 
     ESP_LOGI(TAG, "Gamepad driver analysing");
     ESP_LOG_BUFFER_HEX(TAG, desc, desc_len);
-    if (!hid_gamepad_open(&gamepad, desc, (size_t)desc_len, vid, pid)) {
+    if (!hid_gamepad_open(&decoder->gamepad, desc, (size_t)desc_len, vid, pid)) {
         ESP_LOGW(TAG, "Could not identify gamepad-compatible descriptor");
         return ESP_OK;
     }
 
     static char const* const numbering_name[] = {"standard", "PlayStation", "DualShock 3"};
-    gamepad_numbered                          = gamepad_numbering(&gamepad, vid, pid);
-    ESP_LOGI(TAG, "Gamepad buttons numbered the %s way", numbering_name[gamepad_numbered]);
+    decoder->numbering                        = gamepad_numbering(&decoder->gamepad, vid, pid);
+    ESP_LOGI(TAG, "Gamepad buttons numbered the %s way", numbering_name[decoder->numbering]);
 
     return ESP_OK;
 }
