@@ -8,4 +8,4 @@ dependencies:
   # From GitHub until it is in the component registry
   badgeteam/ble-hid-host:
     git: https://github.com/badgeteam/esp32-component-ble-hid-host.git
-    version: v0.1.0
+    version: v0.2.0

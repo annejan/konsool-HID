@@ -43,6 +43,17 @@ static float card(float x, float y, float w, float h, char const* title) {
     return y + 32;
 }
 
+/// "Gamepad - Stadia Controller, Bluetooth 1", or that nothing is connected
+static void card_title(char* text, size_t size, char const* what, badge_hid_device_t const* device) {
+    if (!device->connected) {
+        snprintf(text, size, "%s - nothing connected", what);
+    } else if (device->bluetooth) {
+        snprintf(text, size, "%s - %.32s, Bluetooth %u", what, device->product, device->bt_slot + 1);
+    } else {
+        snprintf(text, size, "%s - %.32s", what, device->product[0] != '\0' ? device->product : "USB");
+    }
+}
+
 /// Before a part is drawn again on its own: paint over it, and the outline that reaches a pixel
 /// past its fill, in the colour under it
 static void clear_rect(pax_col_t under, float x, float y, float w, float h, float radius) {
@@ -100,7 +111,7 @@ typedef struct {
     char const* r4;
 } button_names_t;
 
-static button_names_t button_names(badge_hid_state_t const* state) {
+static button_names_t button_names(badge_hid_device_t const* state) {
     if (state->vid == 0x18D1 && state->pid == 0x9400) {
         return (button_names_t){"options", "menu", "assist", "capture"};
     }
@@ -183,15 +194,16 @@ static void center_button(float cx, float cy, float r, bool down, char const* la
 /// The gamepad card. With `before` NULL it is drawn whole. Otherwise only the parts whose values
 /// differ from `before` are drawn again: each part covers itself completely, so nothing under it
 /// needs drawing, and a moving stick costs one stick rather than the whole card.
-static void draw_gamepad(float x, float y, float w, float h, badge_hid_state_t const* state,
-                         badge_hid_state_t const* before) {
+static void draw_gamepad(float x, float y, float w, float h, badge_hid_device_t const* state,
+                         badge_hid_device_t const* before) {
     bool const              full = before == NULL;
     gamepad_report_t const* g    = &state->gamepad;
     gamepad_report_t const* b    = full ? NULL : &before->gamepad;
 #define CHANGED(test) (full || (test))
 
-    float const top = full ? card(x, y, w, h, state->gamepad_seen ? "Gamepad" : "Gamepad - nothing connected")
-                           : y + 32;
+    char title[64];
+    card_title(title, sizeof(title), "Gamepad", state);
+    float const top = full ? card(x, y, w, h, title) : y + 32;
 
     button_names_t const names = button_names(state);
     float const             cx    = x + w / 2;
@@ -363,10 +375,12 @@ static void draw_gamepad(float x, float y, float w, float h, badge_hid_state_t c
 }
 
 /// The mouse card, whole when `before` is NULL, otherwise only the parts that changed
-static void draw_mouse(float x, float y, float w, float h, badge_hid_state_t const* state,
-                       badge_hid_state_t const* before) {
+static void draw_mouse(float x, float y, float w, float h, badge_hid_device_t const* state,
+                       badge_hid_device_t const* before) {
     bool const  full = before == NULL;
-    float const top  = full ? card(x, y, w, h, state->mouse_seen ? "Mouse" : "Mouse - nothing connected") : y + 32;
+    char title[64];
+    card_title(title, sizeof(title), "Mouse", state);
+    float const top = full ? card(x, y, w, h, title) : y + 32;
 
     mouse_report_t const* m = &state->mouse;
 
@@ -439,10 +453,17 @@ static void draw_mouse(float x, float y, float w, float h, badge_hid_state_t con
     pax_draw_circle(fb, COL_ACCENT, pad_cx + px, pad_cy + py, 5);
 }
 
+/// The events card has a row per kind of event, and under them one for the last report
+#define EVENT_ROWS (SCREEN_EVENT_COUNT + 1)
+
+static float events_top, events_row_h;
+
 static void draw_events(float x, float y, float w, float h) {
     float const top = card(x, y, w, h, "Last event of each kind");
 
-    float const row_h = (h - (top - y) - 10) / SCREEN_EVENT_COUNT;
+    float const row_h = (h - (top - y) - 10) / EVENT_ROWS;
+    events_top        = top;
+    events_row_h      = row_h;
     for (int i = 0; i < SCREEN_EVENT_COUNT; i++) {
         float const row_y = top + i * row_h;
         if (i == event_latest) {
@@ -454,30 +475,75 @@ static void draw_events(float x, float y, float w, float h) {
     }
 }
 
-/// What is plugged in, or that nothing is
+/// The last report of the device that sent one last: its bytes, and how long after the one before
+/// it came. The row under the events.
+static void draw_report_row(float x, float w, badge_hid_state_t const* state) {
+    float const row_y = events_top + SCREEN_EVENT_COUNT * events_row_h;
+    pax_draw_rect(fb, COL_CARD, x + 8, row_y - 2, w - 16, events_row_h);
+
+    badge_hid_device_t const* d = state->latest >= 0 ? &state->devices[state->latest] : NULL;
+    char                      title[96];
+    char                      line[80];
+    if (d == NULL || !d->connected) {
+        snprintf(title, sizeof(title), "Last report");
+        snprintf(line, sizeof(line), "nothing yet");
+    } else {
+        // Whose it is shows as the lit chip in the strip
+        if (d->interval_us != 0) {
+            snprintf(title, sizeof(title), "Report %lu, %lu.%lu ms since the last", (unsigned long)d->reports,
+                     (unsigned long)(d->interval_us / 1000), (unsigned long)(d->interval_us % 1000 / 100));
+        } else {
+            snprintf(title, sizeof(title), "Report %lu", (unsigned long)d->reports);
+        }
+        char* p = line;
+        for (int i = 0; i < d->raw_length && p < line + sizeof(line) - 3; i++) {
+            p += snprintf(p, line + sizeof(line) - p, "%02x", d->raw[i]);
+            if (i + 1 < d->raw_length && (i & 3) == 3) {
+                *p++ = ' ';
+                *p   = '\0';
+            }
+        }
+    }
+    pax_draw_text(fb, COL_INK, pax_font_saira_regular, 15, x + 18, row_y, title);
+    pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + 18, row_y + 17, line);
+}
+
+/// One chip per connected device, lit for the one that sent the last report, or that nothing is
 static void draw_device_strip(float x, float y, float w, float h, badge_hid_state_t const* state) {
     pax_draw_round_rect(fb, COL_CARD, x, y, w, h, 8);
     pax_outline_round_rect(fb, COL_LINE, x, y, w, h, 8);
-    pax_draw_circle(fb, state->device_connected ? COL_ACCENT : COL_LINE, x + 16, y + h / 2, 5);
 
-    char text[96];
-    if (state->device_connected) {
-        char const* product = state->product[0] != '\0' ? state->product : "unnamed device";
-        if (state->manufacturer[0] != '\0') {
-            snprintf(text, sizeof(text), "%s  %s", state->manufacturer, product);
-        } else {
-            snprintf(text, sizeof(text), "%s", product);
+    float chip_x = x + 8;
+    int   shown  = 0;
+    for (int i = 0; i < BADGE_HID_MAX_DEVICES; i++) {
+        badge_hid_device_t const* d = &state->devices[i];
+        if (!d->connected) {
+            continue;
         }
-    } else {
-        snprintf(text, sizeof(text), "Nothing connected, plug in a keyboard, mouse or gamepad");
+        static char const* const kind_name[] = {"keyboard", "mouse", "pad"};
+        char const*              name = d->product[0] != '\0' ? d->product : kind_name[d->kind];
+        char                     text[48];
+        if (d->bluetooth) {
+            snprintf(text, sizeof(text), "BT%u %.16s", d->bt_slot + 1, name);
+        } else {
+            snprintf(text, sizeof(text), "USB %.16s", name);
+        }
+        pax_vec2f const size   = pax_text_size(pax_font_sky_mono, 13, text);
+        float const     chip_w = size.x + 30;
+        if (chip_x + chip_w > x + w - 8) {
+            break;  // No room: the rest are left out
+        }
+        bool const latest = state->latest == i;
+        pax_draw_round_rect(fb, latest ? COL_INK : COL_BG, chip_x, y + 5, chip_w, h - 10, (h - 10) / 2);
+        pax_draw_circle(fb, latest ? COL_ACCENT : COL_LINE, chip_x + 12, y + h / 2, 4);
+        pax_draw_text(fb, latest ? COL_CARD : COL_INK, pax_font_sky_mono, 13, chip_x + 22, y + h / 2 - 8, text);
+        chip_x += chip_w + 6;
+        shown++;
     }
-    pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 30, y + h / 2 - 10, text);
-
-    if (state->device_connected) {
-        char const* kind = strcmp(state->protocol, "NONE") == 0 ? "HID" : state->protocol;
-        snprintf(text, sizeof(text), "%s   %04X:%04X", kind, state->vid, state->pid);
-        pax_vec2f size = pax_text_size(pax_font_sky_mono, 13, text);
-        pax_draw_text(fb, COL_SOFT, pax_font_sky_mono, 13, x + w - 14 - size.x, y + h / 2 - 8, text);
+    if (shown == 0) {
+        pax_draw_circle(fb, COL_LINE, x + 16, y + h / 2, 5);
+        pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 30, y + h / 2 - 10,
+                      "Nothing connected, plug in a keyboard, mouse or gamepad, or F4 for Bluetooth");
     }
 }
 
@@ -504,7 +570,7 @@ static void draw_chrome(char const* hints) {
     float const left_w  = (width - margin * 3) * 0.58f;
     float const right_x = margin + left_w + margin;
     float const right_w = width - right_x - margin;
-    float const mouse_h = body_h * 0.44f;
+    float const mouse_h = body_h * 0.36f;
 
     rect_pad    = (rect_t){margin, body_y, left_w, body_h};
     rect_mouse  = (rect_t){right_x, body_y, right_w, mouse_h};
@@ -526,16 +592,25 @@ static void draw_chrome(char const* hints) {
 }
 
 static char const HINTS_HID[] = "F1 launcher   F2 backlight off   F3 backlight on   F4 bluetooth";
-static char const HINTS_BLE[] = "F1 launcher   F4 back   F5 forget pairings   arrows pick   enter connect";
+static char const HINTS_BLE[] = "F1 launcher   F4 back   F5 forget pairings   arrows pick   enter connect or hang up";
 
-static bool device_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
-    return a->device_connected != b->device_connected || a->vid != b->vid || a->pid != b->pid;
-}
-
-static bool gamepad_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
-    if (a->gamepad_seen != b->gamepad_seen || a->gamepad.numbering != b->gamepad.numbering) {
+/// Which devices there are, and which one reported last: what the strip shows
+static bool strip_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
+    if (a->latest != b->latest) {
         return true;
     }
+    for (int i = 0; i < BADGE_HID_MAX_DEVICES; i++) {
+        badge_hid_device_t const* x = &a->devices[i];
+        badge_hid_device_t const* y = &b->devices[i];
+        if (x->connected != y->connected || x->vid != y->vid || x->pid != y->pid || x->kind != y->kind ||
+            x->bt_slot != y->bt_slot || strcmp(x->product, y->product) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool gamepad_changed(badge_hid_device_t const* a, badge_hid_device_t const* b) {
     gamepad_report_t const* x = &a->gamepad;
     gamepad_report_t const* y = &b->gamepad;
     return x->buttons.val != y->buttons.val || x->usage_buttons != y->usage_buttons || x->lx != y->lx ||
@@ -544,49 +619,86 @@ static bool gamepad_changed(badge_hid_state_t const* a, badge_hid_state_t const*
            x->dpad_right != y->dpad_right;
 }
 
-static bool mouse_changed(badge_hid_state_t const* a, badge_hid_state_t const* b) {
-    return a->mouse_seen != b->mouse_seen || a->mouse.buttons.val != b->mouse.buttons.val || a->mouse_x != b->mouse_x ||
-           a->mouse_y != b->mouse_y || a->mouse_scroll != b->mouse_scroll || a->mouse_tilt != b->mouse_tilt;
+static bool mouse_changed(badge_hid_device_t const* a, badge_hid_device_t const* b) {
+    return a->mouse.buttons.val != b->mouse.buttons.val || a->mouse_x != b->mouse_x || a->mouse_y != b->mouse_y ||
+           a->mouse_scroll != b->mouse_scroll || a->mouse_tilt != b->mouse_tilt;
 }
 
-static badge_hid_state_t drawn_state;
-static bool              events_dirty = true;
+/// Whether a card must be drawn whole: it shows another device, or the same one changed shape
+static bool card_changed(badge_hid_device_t const* a, badge_hid_device_t const* b) {
+    return a->connected != b->connected || a->vid != b->vid || a->pid != b->pid || a->bt_slot != b->bt_slot ||
+           a->bluetooth != b->bluetooth || a->gamepad_seen != b->gamepad_seen || a->mouse_seen != b->mouse_seen ||
+           a->gamepad.numbering != b->gamepad.numbering || strcmp(a->product, b->product) != 0;
+}
+
+/// The device a card shows: the one of its kind that reported last, else the first that is
+/// connected, else an empty one
+static badge_hid_device_t const* shown_device(badge_hid_state_t const* state, int8_t latest, badge_hid_kind_t kind) {
+    static badge_hid_device_t const nothing = {.gamepad = {.lx = 128, .ly = 128, .rx = 128, .ry = 128}};
+    if (latest >= 0 && state->devices[latest].connected) {
+        return &state->devices[latest];
+    }
+    for (int i = 0; i < BADGE_HID_MAX_DEVICES; i++) {
+        if (state->devices[i].connected && state->devices[i].kind == kind) {
+            return &state->devices[i];
+        }
+    }
+    return &nothing;
+}
+
+static badge_hid_state_t  drawn_state;
+static badge_hid_device_t drawn_pad;
+static badge_hid_device_t drawn_mouse;
+static bool               events_dirty = true;
 
 /// Repaint what changed, and only that. Filling a card costs far more than sending the frame, so
 /// leaving the other three alone is the difference between a display that keeps up and one that
 /// does not.
 bool screen_refresh(badge_hid_state_t const* now, bool everything) {
-    badge_hid_state_t const state = *now;
+    static badge_hid_state_t state;  // Too big for the caller's stack, with several devices
+    state = *now;
 
     bool painted = everything;
     if (everything) {
         draw_chrome(HINTS_HID);
     }
 
-    if (everything || device_changed(&drawn_state, &state)) {
+    if (everything || strip_changed(&drawn_state, &state)) {
         draw_device_strip(rect_strip.x, rect_strip.y, rect_strip.w, rect_strip.h, &state);
         painted = true;
     }
-    // Whole cards when what they show changes shape, otherwise only the parts that moved
-    bool const pad_whole = everything || device_changed(&drawn_state, &state) ||
-                           state.gamepad_seen != drawn_state.gamepad_seen ||
-                           state.gamepad.numbering != drawn_state.gamepad.numbering;
-    if (pad_whole || gamepad_changed(&drawn_state, &state)) {
-        draw_gamepad(rect_pad.x, rect_pad.y, rect_pad.w, rect_pad.h, &state, pad_whole ? NULL : &drawn_state);
+
+    // Whole cards when they show another device, otherwise only the parts that moved
+    badge_hid_device_t const pad       = *shown_device(&state, state.latest_gamepad, BADGE_HID_KIND_GAMEPAD);
+    bool const               pad_whole = everything || card_changed(&drawn_pad, &pad);
+    if (pad_whole || gamepad_changed(&drawn_pad, &pad)) {
+        draw_gamepad(rect_pad.x, rect_pad.y, rect_pad.w, rect_pad.h, &pad, pad_whole ? NULL : &drawn_pad);
         painted = true;
     }
-    bool const mouse_whole = everything || state.mouse_seen != drawn_state.mouse_seen;
-    if (mouse_whole || mouse_changed(&drawn_state, &state)) {
-        draw_mouse(rect_mouse.x, rect_mouse.y, rect_mouse.w, rect_mouse.h, &state, mouse_whole ? NULL : &drawn_state);
+    badge_hid_device_t const mouse       = *shown_device(&state, state.latest_mouse, BADGE_HID_KIND_MOUSE);
+    bool const               mouse_whole = everything || card_changed(&drawn_mouse, &mouse);
+    if (mouse_whole || mouse_changed(&drawn_mouse, &mouse)) {
+        draw_mouse(rect_mouse.x, rect_mouse.y, rect_mouse.w, rect_mouse.h, &mouse, mouse_whole ? NULL : &drawn_mouse);
         painted = true;
     }
-    if (everything || events_dirty) {
+
+    bool const events_drawn = everything || events_dirty;
+    if (events_drawn) {
         draw_events(rect_events.x, rect_events.y, rect_events.w, rect_events.h);
         events_dirty = false;
         painted      = true;
     }
+    badge_hid_device_t const* was = drawn_state.latest >= 0 ? &drawn_state.devices[drawn_state.latest] : NULL;
+    badge_hid_device_t const* is  = state.latest >= 0 ? &state.devices[state.latest] : NULL;
+    if (events_drawn || drawn_state.latest != state.latest ||
+        (is != NULL && was != NULL && is->reports != was->reports)) {
+        draw_report_row(rect_events.x, rect_events.w, &state);
+        painted = true;
+    }
 
     drawn_state = state;
+    drawn_pad   = pad;
+    drawn_mouse = mouse;
     return painted;
 }
 
@@ -623,8 +735,6 @@ static char const* ble_hid_status_text(ble_hid_snapshot_t const* ble) {
             return "scanning";
         case BLE_HID_STATUS_CONNECTING:
             return "connecting";
-        case BLE_HID_STATUS_CONNECTED:
-            return "connected";
         case BLE_HID_STATUS_FAILED:
         default:
             return "failed";
@@ -668,8 +778,8 @@ static void draw_log(float x, float top, float bottom, logtail_t const* log) {
 static void draw_ble(float x, float y, float w, float h, ble_hid_snapshot_t const* ble, int selected,
                      logtail_t const* log) {
     char title[96];
-    if (ble->status == BLE_HID_STATUS_CONNECTING || ble->status == BLE_HID_STATUS_CONNECTED) {
-        snprintf(title, sizeof(title), "Bluetooth LE - %s: %s", ble_hid_status_text(ble), ble->peer);
+    if (ble->status == BLE_HID_STATUS_CONNECTING) {
+        snprintf(title, sizeof(title), "Bluetooth LE - %s: %s", ble_hid_status_text(ble), ble->connecting);
     } else {
         snprintf(title, sizeof(title), "Bluetooth LE - %s", ble_hid_status_text(ble));
     }
@@ -696,10 +806,16 @@ static void draw_ble(float x, float y, float w, float h, ble_hid_snapshot_t cons
         draw_log(x + 14, log_top, y + h - 8, log);
         return;
     }
-    if (ble->status == BLE_HID_STATUS_CONNECTED) {
-        pax_draw_text(fb, COL_INK, pax_font_saira_regular, 16, x + 14, top + 4,
-                      "Press F4 to see what it sends. Esc hangs up.");
-        return;
+    if (ble->connected_count > 0) {
+        // Who is connected, as the player each one is
+        char* p   = text;
+        char* end = text + sizeof(text);
+        p        += snprintf(p, end - p, "Connected:");
+        for (int i = 0; i < ble->connected_count && p < end; i++) {
+            p += snprintf(p, end - p, "  BT%u %.20s", ble->connected[i].slot + 1, ble->connected[i].name);
+        }
+        pax_draw_text(fb, COL_INK, pax_font_saira_regular, 15, x + 14, top, text);
+        top += 24;
     }
     if (ble->error[0] != '\0') {
         // What happened to the last connection, above the list
@@ -731,7 +847,16 @@ static void draw_ble(float x, float y, float w, float h, ble_hid_snapshot_t cons
         pax_draw_text(fb, d->name[0] != '\0' ? COL_INK : COL_SOFT, pax_font_saira_regular, 15, x + 210, row_y,
                       d->name[0] != '\0' ? d->name : "(no name)");
 
-        if (hid) {
+        int connected_slot = -1;
+        for (int c = 0; c < ble->connected_count; c++) {
+            if (memcmp(ble->connected[c].addr, d->addr, 6) == 0) {
+                connected_slot = ble->connected[c].slot;
+            }
+        }
+        if (connected_slot >= 0) {
+            snprintf(text, sizeof(text), "BT%d, connected", connected_slot + 1);
+            pax_draw_text(fb, COL_INK, pax_font_sky_mono, 13, x + w - 250, row_y + 2, text);
+        } else if (hid) {
             pax_draw_text(fb, COL_ACCENT, pax_font_sky_mono, 13, x + w - 210, row_y + 2, ble_hid_kind_text(d->kind));
         }
 

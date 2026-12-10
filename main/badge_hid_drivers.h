@@ -143,3 +143,25 @@ esp_err_t decode_descriptor_register_driver(const uint8_t* const desc, const int
 /// The caller holds the USB handle, so sending the feature report that gets a device talking is
 /// its job rather than this one's.
 const hid_gamepad_quirk_t* badge_hid_gamepad_quirk(void);
+
+/// @brief Everything needed to read the reports of one device, worked out from its descriptor
+///
+/// One per device, so two pads, or a pad and a mouse, are read side by side. The functions above
+/// without a decoder use one shared decoder, for a single device.
+typedef struct {
+    uint8_t             proto;  ///< HID_PROTOCOL_KEYBOARD, _MOUSE or _NONE, as the device was opened
+    hid_layout_t        mouse_layout;
+    hid_gamepad_t       gamepad;
+    gamepad_numbering_t numbering;
+} hid_decoder_t;
+
+/// @brief Work out how to read a device's reports. Clears the decoder first.
+esp_err_t hid_decoder_open(hid_decoder_t* decoder, const uint8_t* desc, int desc_len, uint8_t proto, uint16_t vid,
+                           uint16_t pid);
+
+/// @brief Decode one report of the device
+mouse_report_t   hid_decoder_mouse(const hid_decoder_t* decoder, const uint8_t* data, int length);
+gamepad_report_t hid_decoder_gamepad(const hid_decoder_t* decoder, const uint8_t* data, int length);
+
+/// @brief The quirks of the device when it is a gamepad, NULL when it needs none
+const hid_gamepad_quirk_t* hid_decoder_quirk(const hid_decoder_t* decoder);

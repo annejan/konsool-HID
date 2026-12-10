@@ -136,15 +136,15 @@ void blit(void) {
 
 // Bluetooth devices go to the same parser as USB devices
 static void bt_connected(void* arg, ble_hid_peer_t const* peer, uint8_t const* report_map, size_t length) {
-    badge_hid_bt_connected(report_map, length, peer->vendor_id, peer->product_id, peer->name);
+    badge_hid_bt_connected(peer->slot, report_map, length, peer->vendor_id, peer->product_id, peer->name);
 }
 
-static void bt_input(void* arg, uint8_t const* report, size_t length) {
-    badge_hid_bt_report(report, (int)length);
+static void bt_input(void* arg, ble_hid_peer_t const* peer, uint8_t const* report, size_t length) {
+    badge_hid_bt_report(peer->slot, report, (int)length);
 }
 
-static void bt_disconnected(void* arg) {
-    badge_hid_bt_disconnected();
+static void bt_disconnected(void* arg, ble_hid_peer_t const* peer) {
+    badge_hid_bt_disconnected(peer->slot);
 }
 
 static void bt_start(void) {
@@ -249,7 +249,7 @@ static bool showing_ble = false;
 // address, because the list sorts itself again with every advertisement.
 static ble_hid_snapshot_t ble;  // Too big for the main task's stack
 static logtail_t      log_tail;
-static ble_hid_status_t   ble_status_seen = BLE_HID_STATUS_OFF;
+static uint8_t           ble_connected_seen = 0;
 static uint8_t        picked_addr[6];
 static bool           picked          = false;
 
@@ -287,10 +287,10 @@ static void refresh(bool everything) {
             return;
         }
         ble_hid_get_snapshot(&ble);
-        if (ble.status != ble_status_seen) {
-            bool const just_connected = ble.status == BLE_HID_STATUS_CONNECTED;
-            ble_status_seen           = ble.status;
-            if (just_connected) {
+        if (ble.connected_count != ble_connected_seen) {
+            bool const one_more = ble.connected_count > ble_connected_seen;
+            ble_connected_seen  = ble.connected_count;
+            if (one_more) {
                 // Show what the device sends rather than the list it was picked from
                 showing_ble = false;
                 refresh(true);
@@ -482,6 +482,9 @@ void app_main(void) {
                         showing_ble = !showing_ble;
                         if (showing_ble) {
                             bt_start();
+                            // Only a device that connects from here on goes back to the HID page
+                            ble_hid_get_snapshot(&ble);
+                            ble_connected_seen = ble.connected_count;
                         }
                         refresh(true);
                     }
@@ -495,7 +498,16 @@ void app_main(void) {
                             pick_row(row + 1);
                             refresh(false);
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_RETURN && row >= 0) {
-                            ble_hid_connect(&ble.devices[row]);
+                            // Enter on a device that is connected hangs it up, on another connects it
+                            bool connected = false;
+                            for (int i = 0; i < ble.connected_count; i++) {
+                                connected |= memcmp(ble.connected[i].addr, ble.devices[row].addr, 6) == 0;
+                            }
+                            if (connected) {
+                                ble_hid_disconnect(ble.devices[row].addr);
+                            } else {
+                                ble_hid_connect(&ble.devices[row]);
+                            }
                             refresh(true);
                         } else if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_ESC) {
                             ble_hid_cancel();
